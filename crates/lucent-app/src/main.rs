@@ -586,6 +586,29 @@ fn pill_luminance(bgra: &[u8], width: u32, inner: [u32; 4]) -> (f32, f32) {
     if n == 0 { (0.0, 0.0) } else { (sum / n as f32 / 255.0, rel / n as f32) }
 }
 
+// Screen positions are relative to the actual pill, not the capture margin.
+// Hysteresis is per band, so a bright window does not flip the whole dock.
+fn local_ink(pixels: &[u8], width: u32, [x,y,w,h]: [u32;4], previous: &[f32;64]) -> [f32;64] {
+    std::array::from_fn(|i| {
+        let span = w.max(h);
+        let start = span*i as u32/64;
+        let end = (span*(i as u32+1)/64).max(start+1).min(span);
+        let rect = if w>=h { [x+start,y,end-start,h] } else { [x,y+start,w,end-start] };
+        ink_target(pill_luminance(pixels,width,rect).1, previous[i])
+    })
+}
+
+#[test]
+fn contrast_tracks_each_side_of_a_split_desktop() {
+    let mut px = vec![0u8; 128*8*4];
+    for row in px.chunks_mut(128*4) { row[..64*4].fill(255); }
+    let ink = local_ink(&px,128,[0,0,128,8],&[0.0;64]);
+    assert_eq!((ink[4],ink[60]),(1.0,0.0));
+    px.reverse();
+    let ink = local_ink(&px,128,[0,0,128,8],&ink);
+    assert_eq!((ink[4],ink[60]),(0.0,1.0));
+}
+
 /// Dark ink of Frost White (`#111113`), the foreground the dock switches to over bright desktops.
 const INK_L: f32 = 0.0056;
 
@@ -619,6 +642,7 @@ fn run(cmd: Command, icon: Option<[i32; 4]>, wake: Sender<()>) {
             Command::Activate(hwnd) => genie::activate_window(*hwnd, icon),
             Command::Focus(hwnd) => window_previews::focus(*hwnd),
             Command::Close(hwnds) => hwnds.iter().map(|&h| apps_enum::close_window(h)).collect(),
+            Command::MoveWindow(hwnd) => watch::move_to_next(*hwnd),
             Command::Kill(hwnds) => kill_windows(hwnds),
             Command::Reveal(target) => app_search::open_path(target),
             // Quoted, as Explorer's own « Copy as path » gives it.
@@ -917,10 +941,12 @@ impl Bar {
                 pill_luminance(&f.bgra, f.width, [x, y, ((r.right - r.left).max(0) as u32).min(f.width - x), ((r.bottom - r.top).max(0) as u32).min(f.height - y)])
             };
             card_lum = card.map(|r| lum(r).0);
-            (f.origin, (f.width, f.height), lum(pill))
+            let bands = local_ink(&f.bgra, f.width, f.inner, &self.dock.local_ink);
+            (f.origin, (f.width, f.height), lum(pill), bands)
         };
         let got = if self.label == MAIN { dxgi_capture::with_latest(read) } else { dxgi_capture::with_extra(&self.label, read) };
-        if let Some((origin, size, (lum, rel_lum))) = got {
+        if let Some((origin, size, (lum, rel_lum), bands)) = got {
+            self.dock.local_ink = bands;
             // Live glass is excluded from screenshots: this line is the proof a dock gets its capture.
             if cfg!(debug_assertions) && self.origin.is_none() {
                 eprintln!("lucent-obsidian: {} first frame {}x{}", self.label, size.0, size.1);
@@ -1339,7 +1365,6 @@ struct App {
     prayer_due: Option<Instant>,
     calendar_due: Option<Instant>,
     /// Settings › About « Install and restart »: the verified installer, started once the loop has ended.
-    install: Option<std::path::PathBuf>,
     /// Lucent's own Start menu pins (`kv.start_pins`); None until the user pins or unpins one there.
     start_list: Option<Vec<serde_json::Value>>,
     /// « Annuler la dernière action »: the bar as it was before each change, newest last (30 at most).
@@ -1848,7 +1873,7 @@ impl App {
             .with_skip_taskbar(true)
             .with_undecorated_shadow(false)
             .with_drag_and_drop(false)
-            .with_class_name("LucentObsidianDock");
+            .with_class_name("LucentObsidianCustomDock");
         let window = Arc::new(event_loop.create_window(attrs).map_err(|e| format!("create_window: {e}"))?);
         // Chinese / Japanese / Korean input methods hand their text over as IME commits (`Ime::Commit`).
         // shortcut: the candidate list opens at the window's corner; call set_ime_cursor_area if users ask for it at the caret.
@@ -2011,7 +2036,7 @@ impl App {
                     graphics::start(self.sink.clone());                }
                 let extras = self.bars.len() > 1 && self.settings.glass_all_monitors;
                 // A main bar with its own flat look (bars per screen) takes no capture and stays capturable.
-                graphics::configure(Some(self.bars[0].hwnd.0 as isize), self.bars[0].body == Body::Live, self.snapshot(), extras);
+                graphics::configure(Some(self.bars[0].hwnd.0 as isize), self.bars[0].body == Body::Live, self.options.snapshot, self.settings.capture_visible, extras);
                 // Extra rects sent before `configure` enabled them were dropped.
                 for bar in &mut self.bars {
                     bar.capture_rect = None;
@@ -2261,7 +2286,6 @@ impl App {
     /// Live glass <-> theme surface, or snapshot mode on / off, on the docks as they are (no new windows).
     fn swap_glass(&mut self, body: Body) {
         self.body = body;
-        let snapshot = self.snapshot();
         let extras_live = self.settings.glass_all_monitors;
         for (i, bar) in self.bars.iter_mut().enumerate() {
             // Same rule as `create_bar`: extra docks keep live glass only with their own capture.
@@ -2274,13 +2298,13 @@ impl App {
                 graphics::start(self.sink.clone());
             }
             let extras = self.bars.len() > 1 && extras_live;
-            graphics::configure(Some(self.bars[0].hwnd.0 as isize), self.bars[0].body == Body::Live, snapshot, extras);
+            graphics::configure(Some(self.bars[0].hwnd.0 as isize), self.bars[0].body == Body::Live, self.options.snapshot, self.settings.capture_visible, extras);
             for bar in &mut self.bars {
                 bar.capture_rect = None;
                 bar.sync_capture();
             }
         } else if self.capture_started {
-            graphics::configure(None, false, false, false);
+            graphics::configure(None, false, false, false, false);
         }
         for bar in &mut self.bars {
             if !bar.live() {
@@ -2792,7 +2816,7 @@ impl App {
         self.body == Body::Live && !self.snapshot()
     }
 
-    /// « Visible dans les captures » (or `--snapshot`): the glass refracts one still frame and stays capturable.
+    /// Both explicit stills and the live adjacent-band mode remain visible to remote viewers.
     fn snapshot(&self) -> bool {
         self.options.snapshot || self.settings.capture_visible
     }
@@ -2802,7 +2826,7 @@ impl App {
         let docks = self.bars.iter().map(|b| watch::Dock { monitor: b.monitor_rect, window: b.window_rect, rects: Vec::new(), scale: b.scale, hold: false, revealed: false, hwnd: b.hwnd.0 as isize, edge: Some(DockEdge::parse(&b.dock.settings.position)), full: b.full, auto_hidden: b.auto_hidden || b.dock.slid_away() }).collect();
         let s = &self.settings;
         // Kept on the other screens, the covered one's bar is still a rest at the edge away.
-        let keep_others = s.keep_other_screens && s.dock_all_monitors;
+        let keep_others = s.keep_other_screens;
         let rules = watch::Rules { auto_hide: s.auto_hide_dock, hide_on_fullscreen: s.hide_on_fullscreen, hide_on_maximized: s.hide_on_maximized, game_mode: s.game_mode, edge: DockEdge::parse(&s.position), desktop_only: s.desktop_only, fullscreen_reveal: keep_others, keep_others, adaptive_keep_stretched: s.adaptive_keep_stretched, adaptive_split_stretch: s.adaptive_split_stretch };
         self.watch.set_docks(docks, rules);
     }
@@ -3523,12 +3547,6 @@ impl App {
                 }
             }
             settings::Do::Quit => self.quit(event_loop, concat!("main.rs:", line!())),
-            settings::Do::Install(path) => {
-                // The installer starts from `main` once the taskbar is back and the mutex is released.
-                lucent_core::win32::exit_log(&format!("lucent-obsidian: update, installing {}", path.display()));
-                self.install = Some(path);
-                self.quit(event_loop, concat!("main.rs:", line!()));
-            }
             settings::Do::ResetHistory => self.automations.reset_history(),
             settings::Do::Test(rule) => {
                 let Some(bar) = self.bars.first() else { return };
@@ -3719,7 +3737,7 @@ impl App {
         if rebuild {
             // Live glass on / off, snapshot mode, the monitors with a dock: new windows and a new capture.
             if body != Body::Live && self.capture_started {
-                graphics::configure(None, false, false, false);
+                graphics::configure(None, false, false, false, false);
             }
             self.body = body;
             // A Start menu switch (« Visible dans les captures », « Mode clair ») rebuilds the docks: its menu opens
@@ -3758,7 +3776,7 @@ impl App {
                 // The main bar left (or came back to) live glass on its own: its capture follows.
                 if i == 0 && was != bar.body && self.body == Body::Live && self.capture_started {
                     let extras = n_bars > 1 && new.glass_all_monitors;
-                    graphics::configure(Some(bar.hwnd.0 as isize), bar.body == Body::Live, self.options.snapshot || new.capture_visible, extras);
+                    graphics::configure(Some(bar.hwnd.0 as isize), bar.body == Body::Live, self.options.snapshot, new.capture_visible, extras);
                 }
                 bar.dock.apply_settings(own, lang);
                 if new.disabled_modules != old.disabled_modules || new.bars_per_screen != old.bars_per_screen {
@@ -4233,10 +4251,9 @@ impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         // Re-points the Run value at this exe on every start (a moved build keeps launching).
         static AUTOSTART: std::sync::Once = std::sync::Once::new();
-        AUTOSTART.call_once(|| set_autostart(self.settings.launch_at_login));
+        AUTOSTART.call_once(|| { if self.settings.launch_at_login { set_autostart(true); } });
         static UPDATES: std::sync::Once = std::sync::Once::new();
         UPDATES.call_once(|| {
-            self.rt.spawn(update::watch(self.host.clone()));
             // Live notification-area icons; its window exists only while the taskbar is replaced.
             lucent_core::win32::tray_host::start(self.host.clone());
         });
@@ -4483,13 +4500,6 @@ impl ApplicationHandler<UserEvent> for App {
                 Ok(t) => self.toast(event_loop, t),
                 Err(e) => eprintln!("lucent-obsidian: toast: {e}"),
             },
-            UserEvent::Data(topic, v) if topic == "update:install" => {
-                if let Some(path) = v.as_str() {
-                    lucent_core::win32::exit_log(&format!("lucent-obsidian: update, installing {path}"));
-                    self.install = Some(std::path::PathBuf::from(path));
-                    self.quit(event_loop, concat!("main.rs:", line!()));
-                }
-            }
             UserEvent::Data(topic, v) if topic == "admin:keys" => {
                 let (on, failed) = (widgets::data::flag(&v, "on"), v.get("error").and_then(|e| e.as_str()));
                 match failed {
@@ -4805,6 +4815,22 @@ impl ApplicationHandler<UserEvent> for App {
                     // These change the dock's own app list: they run like its context-menu commands.
                     let cmd = match a {
                         // « Jeux » lives in the Start menu: the dock has its widget.
+                        Act::PickPin => {
+                            let owner = self.bars[i].hwnd.0 as isize;
+                            let proxy = self.proxy.clone();
+                            let title = i18n::ui_dyn(self.lang,"widget.pin-add.name").unwrap_or("Pin an app");
+                            let slot = apps_enum::pins().len();
+                            let _ = std::thread::Builder::new().name("pin-picker".into()).spawn(move || {
+                                if let Ok(Some(path)) = overlay::pick_file(owner,title,"Apps","*.exe;*.lnk") {
+                                    if !path.extension().and_then(|e| e.to_str()).is_some_and(|ext|
+                                        ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("lnk")) { return; }
+                                    if let Some(pin) = apps_enum::dropped_pin(path.to_string_lossy().into_owned()) {
+                                        let _ = proxy.send_event(UserEvent::PinsDropped(slot,vec![pin]));
+                                    }
+                                }
+                            });
+                            continue;
+                        }
                         Act::Pin(target, name) if target == widgets::act::GAMES_APP => Command::PinStart { icon_key: target.clone(), target, name },
                         Act::Pin(target, name) => Command::Pin { icon_key: target.clone(), target, name },
                         Act::PinStart(target, name) => Command::PinStart { icon_key: target.clone(), target, name },
@@ -5337,13 +5363,11 @@ fn set_autostart(on: bool) {
             if let Ok(exe) = std::env::current_exe() {
                 let v: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain([0]).collect();
                 let bytes = std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2);
-                let _ = RegSetValueExW(key, w!("LucentObsidian"), None, REG_SZ, Some(bytes));
+                let _ = RegSetValueExW(key, w!("LucentObsidianCustom"), None, REG_SZ, Some(bytes));
             }
         } else {
-            let _ = RegDeleteValueW(key, w!("LucentObsidian"));
+            let _ = RegDeleteValueW(key, w!("LucentObsidianCustom"));
         }
-        // The app's former name: never two entries starting two copies.
-        let _ = RegDeleteValueW(key, w!("LucentOptimized"));
         let _ = RegCloseKey(key);
     }
 }
@@ -5355,8 +5379,6 @@ fn main() {
     if args.first().is_some_and(|a| a == win_key::WINKEY_FLAG) {
         return win_key::run_helper(&args[1..]);
     }
-    // Own settings / layout / db, apart from the Tauri Lucent's.
-    lucent_core::storage::db::set_data_folder("lucent-obsidian");
     overlay::start_float_keeper();
     // Every panic reaches exit.log, also when Lucent (Tauri) owns the taskbar and the crash guards are not armed.
     let previous = std::panic::take_hook();
@@ -5375,9 +5397,9 @@ fn main() {
     }
     // `--restart` (a copy whose GPU device was lost): close it gracefully, then start as usual.
     if std::env::args().any(|a| a == RESTART_FLAG) {
-        shell::quit_running(std::time::Duration::from_secs(10));
+        if !shell::quit_running(std::time::Duration::from_secs(10)) { std::process::exit(1); }
     }
-    // `--quit` (the installer, before it replaces the exe): close the running copy gracefully, taskbar first.
+    // Only the custom sentinel for this exact executable is eligible.
     if std::env::args().any(|a| a == shell::QUIT_FLAG) {
         std::process::exit(if shell::quit_running(std::time::Duration::from_secs(10)) { 0 } else { 1 });
     }
@@ -5396,10 +5418,6 @@ fn main() {
     };
     // A start that never shows a bar must still leave a trace (#190: only the guardian's line was written).
     lucent_core::win32::exit_log(concat!("lucent-obsidian: started ", env!("CARGO_PKG_VERSION")));
-    // WinGloss / WinGlass -> Lucent: copies the old data folder when %APPDATA%\lucent does not exist yet (Tauri parity,
-    // invariant 4b), before anything opens it.
-    lucent_core::storage::db::migrate_legacy_data();
-    // Lucent's settings, pins and widget layout come from its database.
     let db = match Db::open() {
         Ok(db) => db,
         Err(e) => {
@@ -5557,7 +5575,6 @@ fn main() {
         automations,
         prayer_due: None,
         calendar_due: None,
-        install: None,
         start_list: db_start_pins.clone(),
         history: Vec::new(),
         undoing: false,
@@ -5579,20 +5596,7 @@ fn main() {
     lucent_core::win32::microphone::release_apps();
     drop(app.bars.drain(..));
     let error = app.error.take();
-    let install = app.install.take();
     drop(app);
-    if let Some(path) = install {
-        // Taskbar restored by `quit`, windows gone: free the mutex so the new version can start, then hand over.
-        drop(instance);
-        if let Err(e) = lucent_core::updater::launch_installer(&path) {
-            lucent_core::win32::exit_log(&format!("lucent-obsidian: update installer failed to start: {e}"));
-            // Smart App Control or an antivirus refused it: start this version again rather than leave no bar at all.
-            if let Ok(exe) = std::env::current_exe() {
-                let _ = std::process::Command::new(exe).spawn();
-            }
-        }
-        return;
-    }
     drop(instance);
     if let Some(err) = error {
         eprintln!("lucent-obsidian: {err}");

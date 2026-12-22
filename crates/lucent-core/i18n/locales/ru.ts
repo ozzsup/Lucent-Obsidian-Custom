@@ -693,7 +693,7 @@ export const ru: Dictionary = {
   "sysmenu.bulge": "Эффект пузыря",
   "sysmenu.bulgeHint": "Панель выгибается под курсором",
   "sysmenu.captureVisible": "Видна на снимках экрана",
-  "sysmenu.captureVisibleHint": "Док виден на снимках и в трансляциях; стекло использует статичный снимок рабочего стола",
+  "sysmenu.captureVisibleHint": "Панель видна в AnyDesk, на снимках и в трансляциях. Цвет стекла подстраивается под фон.",
   "winx.apps": "Установленные приложения",
   "winx.power-options": "Электропитание",
   "winx.eventvwr": "Просмотр событий",

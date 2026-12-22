@@ -14,12 +14,12 @@ use super::wide;
 
 /// Windows silently drops a toast sent under an identity it does not know: `register` makes this one known, whatever
 /// way the app was installed (the uninstaller removes the key).
-const APP_ID: &str = "com.ayoubyone.lucent-obsidian";
+const APP_ID: &str = "com.ozzsup.lucent-custom";
 
 fn register() {
     static DONE: Once = Once::new();
     DONE.call_once(|| {
-        let (key, name) = (wide(&format!(r"Software\Classes\AppUserModelId\{APP_ID}")), wide("Lucent Obsidian"));
+        let (key, name) = (wide(&format!(r"Software\Classes\AppUserModelId\{APP_ID}")), wide("Lucent Custom"));
         let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), w!("DisplayName"), REG_SZ.0, Some(name.as_ptr() as *const _), (name.len() * 2) as u32) };
         if r.is_err() {
             eprintln!("lucent: native toast identity: {r:?}");

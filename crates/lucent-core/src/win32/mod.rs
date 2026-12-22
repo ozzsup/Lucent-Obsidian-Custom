@@ -6,6 +6,7 @@ pub mod app_search;
 pub mod file_drag;
 pub mod file_search;
 pub mod games;
+pub mod pc_lighting;
 pub mod appbar;
 pub mod apps_enum;
 pub mod audio;
@@ -64,7 +65,7 @@ pub fn request_trim(delay: std::time::Duration) {
 /// a dock that disappears can then be told apart from a crash, a quit command or a session end.
 pub fn exit_log(reason: &str) {
     use std::io::Write;
-    let Some(dir) = std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("lucent")) else { return };
+    let Some(dir) = std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join(crate::storage::db::PROFILE_FOLDER)) else { return };
     // A fresh install has no folder yet: the first stop must still be written down.
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("exit.log");

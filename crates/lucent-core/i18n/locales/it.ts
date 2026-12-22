@@ -693,7 +693,7 @@ export const it: Dictionary = {
   "sysmenu.bulge": "Effetto bolla",
   "sysmenu.bulgeHint": "La barra si gonfia sotto il cursore",
   "sysmenu.captureVisible": "Visibile nelle catture",
-  "sysmenu.captureVisibleHint": "Il dock appare negli screenshot e nelle dirette; il vetro usa un'immagine fissa del desktop",
+  "sysmenu.captureVisibleHint": "Il dock rimane visibile negli screenshot e nelle dirette. I colori del vetro seguono lo sfondo.",
   "winx.apps": "App installate",
   "winx.power-options": "Opzioni risparmio energia",
   "winx.eventvwr": "Visualizzatore eventi",

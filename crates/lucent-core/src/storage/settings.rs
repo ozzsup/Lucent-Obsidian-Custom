@@ -476,7 +476,7 @@ impl Default for WorldClock {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            theme: "beige".into(), // the Lucent icon colour; a new install starts in Lucent, not the WinGlass glass
+            theme: "liquid-glass".into(),
             size: "medium".into(),
             position: "bottom".into(),
             desktop_double_click_icons: false,
@@ -489,17 +489,17 @@ impl Default for Settings {
             app_preview_controls: true,
             taskbar_mode: "completely_hidden".into(),
             hide_on_fullscreen: true,
-            hide_on_maximized: false,
+            hide_on_maximized: true,
             desktop_only: false,
             gpu_preference: "auto".into(),
-            keep_other_screens: false,
+            keep_other_screens: true,
             lock_widgets: false,
             lock_bar_size: false,
             font: "Inter".into(),
             fullscreen_dwell_reveal: false,
-            auto_hide_dock: true,
+            auto_hide_dock: false,
             dock_all_monitors: true,
-            glass_all_monitors: false,
+            glass_all_monitors: true,
             macos_window_animation: true,
             window_animation_style: "genie".into(),
             window_animation_speed: "normal".into(),
@@ -508,7 +508,7 @@ impl Default for Settings {
             simulation: false,
             do_not_disturb: false,
             // « Lancer au démarrage de Windows » is on for a fresh install.
-            launch_at_login: true,
+            launch_at_login: false,
             settings_always_on_top: false,
             eco_mode: crate::win32::os::low_end_pc(),
             accent: "#0A84FF".into(),
@@ -517,7 +517,7 @@ impl Default for Settings {
             night_theme: String::new(),
             accent_windows: false,
             bar_text: String::new(),
-            language: "fr".into(),
+            language: "ru".into(),
             glass_frost_level: DEFAULT_FROST_LEVEL,
             clear_mode: false,
             accent_controls: false,
@@ -541,13 +541,13 @@ impl Default for Settings {
             lyrics_glass_bridge: false,
             glass_bulge: true,
             icon_magnify: true,
-            icon_magnify_in_place: false,
+            icon_magnify_in_place: true,
             dim_minimized: true,
             minimized_opacity: DEFAULT_MINIMIZED_OPACITY,
-            capture_visible: false,
+            capture_visible: true,
             screenshot_dock: false,
             // « Réseau » (live network speed) is off on a fresh install: the bar is not a speedometer.
-            disabled_modules: vec!["network".into()],
+            disabled_modules: Vec::new(),
             apps_scope: "all".into(),
             app_order: Vec::new(),
             apps_max: 0,
@@ -972,14 +972,16 @@ mod tests {
     }
 
     #[test]
-    fn first_launch_is_french_lucent_beige_with_hidden_taskbar() {
+    fn first_launch_is_capture_visible_glass_without_autostart() {
         let s = Settings::default();
-        assert_eq!(s.language, "fr");
-        assert_eq!(s.theme, "beige");
+        assert_eq!(s.language, "ru");
+        assert_eq!(s.theme, "liquid-glass");
+        assert!(s.capture_visible && s.keep_other_screens && s.hide_on_maximized && s.hide_on_fullscreen);
+        assert!(!s.auto_hide_dock && !s.reserves_space() && !s.admin_keys && !s.providers.use_local_cli_credentials);
         assert!(s.win_key_menu);
         assert!(Settings::parse(r#"{"theme":"black"}"#).0.win_key_menu, "a WinGlass settings file without the key gets it on");
         assert_eq!(s.glass_frost_level, DEFAULT_FROST_LEVEL);
-        assert!(s.launch_at_login);
+        assert!(!s.launch_at_login);
         assert_eq!(s.taskbar_mode, "completely_hidden");
         assert_eq!(s.position, "bottom");
     }
@@ -990,7 +992,7 @@ mod tests {
         let s: Settings = serde_json::from_str(v1).expect("v1 settings parse");
         assert_eq!(s.theme, "midnight");
         assert_eq!(s.dock_height(), 58.0);
-        assert_eq!(s.language, "fr");
+        assert_eq!(s.language, "ru");
         assert_eq!(s.glass_frost_level, DEFAULT_FROST_LEVEL);
     }
 
@@ -1109,7 +1111,7 @@ mod tests {
         // A document already at revision 11 keeps exactly what the user turned on or off.
         let (s, _) = Settings::parse(r#"{"schema":11,"disabledModules":["bluetooth"]}"#);
         assert_eq!(s.disabled_modules, vec!["bluetooth".to_string()]);
-        assert_eq!(Settings::default().disabled_modules, vec!["network".to_string()]);
+        assert!(Settings::default().disabled_modules.is_empty());
     }
 
     #[test]
@@ -1133,4 +1135,15 @@ mod tests {
         assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"NaN"}"#).0.tray_icon_size, "medium");
         assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"huge"}"#).0.tray_icon_size, "medium");
     }
+}
+
+/// A layout must never confer local permissions, even when loaded by an automation.
+pub(crate) fn retain_local_choices(target: &mut serde_json::Value, db: &super::db::Db) {
+    let current = db.kv_get("settings").and_then(|v| serde_json::from_str::<serde_json::Value>(&v).ok()).unwrap_or_default();
+    if !target.is_object() { return; }
+    for key in ["adminKeys", "launchAtLogin"] {
+        target[key] = current[key].as_bool().unwrap_or(false).into();
+    }
+    if !target["providers"].is_object() { target["providers"] = serde_json::json!({}); }
+    target["providers"]["useLocalCliCredentials"] = current["providers"]["useLocalCliCredentials"].as_bool().unwrap_or(false).into();
 }

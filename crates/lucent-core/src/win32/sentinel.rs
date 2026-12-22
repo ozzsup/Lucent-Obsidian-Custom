@@ -282,7 +282,7 @@ pub fn start(callback: Callback) {
         .name("lucent-sentinel".into())
         .spawn(|| unsafe {
             let instance = GetModuleHandleW(None).unwrap_or_default();
-            let class_name = w!("LucentSentinelWindow");
+            let class_name = w!("LucentCustomSentinelWindow");
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(wnd_proc),
                 hInstance: instance.into(),

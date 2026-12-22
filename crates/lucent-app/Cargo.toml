@@ -8,7 +8,7 @@ authors.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "lucent-obsidian"
+name = "lucent-obsidian-custom"
 path = "src/main.rs"
 
 [build-dependencies]
@@ -16,7 +16,7 @@ path = "src/main.rs"
 embed-resource = "3.0.12"
 
 [dependencies]
-lru = { version = "0.16", default-features = false }
+lru = { version = "0.18.2", default-features = false }
 lucent-core = { path = "../lucent-core" }
 lucent-render = { path = "../lucent-render" }
 winit = "0.30"

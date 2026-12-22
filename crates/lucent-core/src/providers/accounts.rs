@@ -4,9 +4,7 @@
 //! CLI login (`claude auth login`, `codex login`, `gemini`) in a console; the browser flow writes
 //! the CLI's credential file, which lucent watches and then reads:
 //!
-//! * Claude Code: `%USERPROFILE%\.claude\.credentials.json` (`claudeAiOauth.accessToken`). When the
-//!   access token is expired it is refreshed with the stored `refreshToken` exactly as Claude Code
-//!   does, and the rotated tokens are written back atomically so Claude Code keeps working.
+//! * Claude Code: access tokens are read-only. Sign in and refresh in the provider CLI.
 //! * Codex CLI: `%USERPROFILE%\.codex\auth.json` (`tokens.access_token`).
 //! * Gemini CLI: `%USERPROFILE%\.gemini\oauth_creds.json` (`access_token`).
 //! * Antigravity CLI (`agy login`): credentials in the OS keyring, never read by lucent; `agy login --status`
@@ -21,7 +19,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Utc;
-use once_cell::sync::Lazy;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -29,10 +26,6 @@ use crate::host::HostRef;
 use crate::storage::secrets;
 use crate::win32::apps_enum;
 
-/// Claude Code's public OAuth client (from the CLI itself) and token endpoint.
-const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
-const CLAUDE_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
-/// Refresh this long before the access token actually expires.
 const EXPIRY_SKEW_MS: i64 = 60_000;
 /// How long a launched CLI login is watched for new credentials.
 const LOGIN_WATCH: Duration = Duration::from_secs(10 * 60);
@@ -141,9 +134,6 @@ pub fn ai(id: &str) -> Option<&'static AiProvider> {
     AI_PROVIDERS.iter().find(|p| p.id == id)
 }
 
-/// Serializes refreshes: two concurrent refreshes would burn the single-use refresh token.
-static REFRESH_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
-
 fn home() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE").map(PathBuf::from)
 }
@@ -164,90 +154,22 @@ fn str_at<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
     v.pointer(pointer).and_then(|x| x.as_str()).filter(|s| !s.is_empty())
 }
 
-/// Write next to the original, then rename over it: a crash never leaves a half-written file.
-fn write_atomic(path: &PathBuf, value: &Value) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.lucent-tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("could not replace {}: {e}", path.display())
-    })
+/// Do not even resolve a credential path before opt-in. Pending polls recheck live settings.
+fn gated<T>(enabled: bool, action: impl FnOnce() -> Option<T>) -> Option<T> {
+    if enabled { action() } else { None }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Claude Code credentials
-// ---------------------------------------------------------------------------------------------
+pub(super) fn cli_credentials(app: &HostRef, id: &str) -> Option<Value> {
+    gated(app.settings().providers.use_local_cli_credentials, || read_json(&credentials_path(id)?))
+}
 
 /// Usable access token from a parsed credentials file, if not (nearly) expired.
 pub fn claude_valid_token(creds: &Value, now_ms: i64) -> Option<String> {
     let token = str_at(creds, "/claudeAiOauth/accessToken")?;
     let expires = creds.pointer("/claudeAiOauth/expiresAt").and_then(|v| v.as_i64()).unwrap_or(i64::MAX);
-    (expires - EXPIRY_SKEW_MS > now_ms).then(|| token.to_string())
+    (expires.saturating_sub(EXPIRY_SKEW_MS) > now_ms).then(|| token.to_string())
 }
 
-/// Merge a token-endpoint response into the credentials file, keeping every other field.
-pub fn apply_claude_refresh(creds: &mut Value, response: &Value, now_ms: i64) -> Result<String, String> {
-    let access = response.get("access_token").and_then(|v| v.as_str()).ok_or("token response has no access_token")?.to_string();
-    let oauth = creds
-        .get_mut("claudeAiOauth")
-        .and_then(|o| o.as_object_mut())
-        .ok_or("credentials file has no claudeAiOauth section")?;
-    oauth.insert("accessToken".into(), json!(access));
-    if let Some(refresh) = response.get("refresh_token").and_then(|v| v.as_str()) {
-        oauth.insert("refreshToken".into(), json!(refresh));
-    }
-    if let Some(secs) = response.get("expires_in").and_then(|v| v.as_i64()) {
-        oauth.insert("expiresAt".into(), json!(now_ms + secs * 1000));
-    }
-    Ok(access)
-}
-
-async fn refresh_claude(path: &PathBuf, client: &reqwest::Client, force: bool) -> Result<String, String> {
-    let _guard = REFRESH_LOCK.lock().await;
-    // Re-read under the lock: Claude Code (or a previous call) may have refreshed meanwhile.
-    let mut creds = read_json(path).ok_or("Claude Code credentials are missing. Sign in again")?;
-    let now = Utc::now().timestamp_millis();
-    if !force {
-        if let Some(token) = claude_valid_token(&creds, now) {
-            return Ok(token);
-        }
-    }
-    let refresh = str_at(&creds, "/claudeAiOauth/refreshToken").ok_or("Claude Code session expired. Use « Se connecter avec Claude »")?;
-    let scopes = creds
-        .pointer("/claudeAiOauth/scopes")
-        .and_then(|s| s.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "))
-        .unwrap_or_else(|| "user:inference user:profile".into());
-    let resp = client
-        .post(CLAUDE_TOKEN_URL)
-        .json(&json!({ "grant_type": "refresh_token", "refresh_token": refresh, "client_id": CLAUDE_CLIENT_ID, "scope": scopes }))
-        .send()
-        .await
-        .map_err(|e| format!("network error: {e}"))?;
-    let status = resp.status();
-    let body: Value = resp.json().await.map_err(|e| format!("invalid token response: {e}"))?;
-    if !status.is_success() {
-        return Err(format!("Claude token refresh failed (HTTP {}). Use « Se connecter avec Claude »", status.as_u16()));
-    }
-    let token = apply_claude_refresh(&mut creds, &body, Utc::now().timestamp_millis())?;
-    write_atomic(path, &creds)?;
-    Ok(token)
-}
-
-/// Claude Code's OAuth access token, refreshed when expired. `Ok(None)` = not signed in.
-pub async fn claude_cli_token(client: &reqwest::Client, force_refresh: bool) -> Result<Option<String>, String> {
-    let Some(path) = credentials_path("claude") else { return Ok(None) };
-    let Some(creds) = read_json(&path) else { return Ok(None) };
-    if !force_refresh {
-        if let Some(token) = claude_valid_token(&creds, Utc::now().timestamp_millis()) {
-            return Ok(Some(token));
-        }
-    }
-    refresh_claude(&path, client, force_refresh).await.map(Some)
-}
-
-// ---------------------------------------------------------------------------------------------
 // Antigravity (agy usage --json)
 // ---------------------------------------------------------------------------------------------
 
@@ -334,6 +256,7 @@ pub struct AccountStatus {
 
 /// Do the CLI credentials carry something that can authenticate (or be refreshed)? File-based CLIs only.
 pub fn cli_signed_in(provider: &str, creds: &Value) -> bool {
+    if provider == "claude" { return claude_valid_token(creds, Utc::now().timestamp_millis()).is_some(); }
     match ai(provider).and_then(|p| p.login.as_ref()).map(|l| &l.creds) {
         Some(Creds::File { signed_in, .. }) => signed_in.iter().any(|ptr| str_at(creds, ptr).is_some()),
         _ => false,
@@ -416,11 +339,11 @@ pub fn run_cli_io(exe: &Path, args: &[&str], input: Option<&str>, cwd: Option<&P
 }
 
 pub fn status(app: &HostRef, provider: &str) -> AccountStatus {
-    let use_cli = app.settings().providers.use_local_cli_credentials;
-    let creds = credentials_path(provider).and_then(|p| read_json(&p));
-    let cli = use_cli && signed_in(provider, creds.as_ref());
     let names = secrets::names(app.db());
     let manual = ai(provider).is_some_and(|p| p.manual_secrets.iter().any(|k| names.iter().any(|n| n == k)));
+    let use_cli = !manual && app.settings().providers.use_local_cli_credentials;
+    let creds = if use_cli { cli_credentials(app, provider) } else { None };
+    let cli = use_cli && signed_in(provider, creds.as_ref());
     let detail = ai(provider)
         .and_then(|p| p.login.as_ref()?.detail)
         .zip(creds.as_ref())
@@ -429,7 +352,7 @@ pub fn status(app: &HostRef, provider: &str) -> AccountStatus {
         provider: provider.to_string(),
         connected: cli || manual,
         source: if manual { "manual" } else if cli { "cli" } else { "none" },
-        cli_installed: find_cli(provider).is_some(),
+        cli_installed: use_cli && find_cli(provider).is_some(),
         detail: if cli { detail } else { None },
     }
 }
@@ -477,6 +400,9 @@ fn modified(path: &PathBuf) -> Option<SystemTime> {
 /// `account:connected` (and refreshes the provider) once new credentials land. Spawn it on a Tokio runtime.
 pub fn start_login(app: &HostRef, provider: &str) -> Result<impl std::future::Future<Output = ()> + Send + 'static, String> {
     let p = ai(provider).filter(|p| p.login.is_some()).ok_or_else(|| format!("no sign-in flow for '{provider}'"))?;
+    if !app.settings().providers.use_local_cli_credentials {
+        return Err("Enable local CLI access in Settings before signing in".into());
+    }
     // None for a keyring CLI: watched through its status command instead of a file.
     let path = credentials_path(provider);
     if path.is_none() && matches!(p.login.as_ref().map(|l| &l.creds), Some(Creds::File { .. })) {
@@ -494,12 +420,13 @@ pub fn start_login(app: &HostRef, provider: &str) -> Result<impl std::future::Fu
         let started = std::time::Instant::now();
         while started.elapsed() < LOGIN_WATCH {
             tokio::time::sleep(Duration::from_secs(if path.is_some() { 2 } else { 4 })).await;
+            if !app.settings().providers.use_local_cli_credentials { return; }
             if let Some(path) = &path {
                 let now = modified(path);
                 if now.is_none() || now == baseline {
                     continue;
                 }
-                let Some(creds) = read_json(path) else { continue };
+                let Some(creds) = cli_credentials(&app, &provider) else { continue };
                 if !cli_signed_in(&provider, &creds) {
                     continue;
                 }
@@ -509,25 +436,12 @@ pub fn start_login(app: &HostRef, provider: &str) -> Result<impl std::future::Fu
                     continue;
                 }
             }
-            enable_local_cli(&app);
+            if !app.settings().providers.use_local_cli_credentials { return; }
             super::api_poller::refresh(&app, &provider).await;
             app.emit("account:connected", serde_json::to_value(status(&app, &provider)).unwrap_or_default());
             return;
         }
     })
-}
-
-/// Signing in through a CLI implies reading its credentials.
-fn enable_local_cli(app: &HostRef) {
-    let mut settings = app.settings();
-    if settings.providers.use_local_cli_credentials {
-        return;
-    }
-    settings.providers.use_local_cli_credentials = true;
-    let _ = settings.save(app.db());
-    app.set_settings(settings.clone());
-    // The native docks and Settings listen on `settings`.
-    app.emit("settings", serde_json::to_value(&settings).unwrap_or_default());
 }
 
 #[cfg(test)]
@@ -551,39 +465,20 @@ mod tests {
     }
 
     #[test]
-    fn refresh_response_rotates_tokens_and_keeps_other_fields() {
-        let now = 1_700_000_000_000;
-        let mut c = creds(now - 1);
-        let token = apply_claude_refresh(&mut c, &json!({ "access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 28800 }), now).unwrap();
-        assert_eq!(token, "new-access");
-        assert_eq!(c.pointer("/claudeAiOauth/accessToken").unwrap(), "new-access");
-        assert_eq!(c.pointer("/claudeAiOauth/refreshToken").unwrap(), "new-refresh");
-        assert_eq!(c.pointer("/claudeAiOauth/expiresAt").unwrap().as_i64(), Some(now + 28_800_000));
-        assert_eq!(c.pointer("/claudeAiOauth/subscriptionType").unwrap(), "max");
-        assert_eq!(c.pointer("/claudeAiOauth/scopes/1").unwrap(), "user:profile");
-        // A response without a rotated refresh token keeps the old one.
-        let mut c2 = creds(now - 1);
-        apply_claude_refresh(&mut c2, &json!({ "access_token": "a2", "expires_in": 60 }), now).unwrap();
-        assert_eq!(c2.pointer("/claudeAiOauth/refreshToken").unwrap(), "old-refresh");
-        assert!(apply_claude_refresh(&mut json!({}), &json!({ "access_token": "x" }), now).is_err());
-        assert!(apply_claude_refresh(&mut creds(0), &json!({ "error": "invalid_grant" }), now).is_err());
-    }
-
-    #[test]
-    fn atomic_write_replaces_the_file() {
-        let dir = std::env::temp_dir().join(format!("lucent-accounts-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(".credentials.json");
-        std::fs::write(&path, "{}").unwrap();
-        write_atomic(&path, &creds(5)).unwrap();
-        assert_eq!(read_json(&path).unwrap(), creds(5));
-        assert!(!path.with_extension("json.lucent-tmp").exists());
-        let _ = std::fs::remove_dir_all(&dir);
+    fn no_file_access_without_consent() {
+        let mut reads = 0;
+        let mut probe = || { reads += 1; Some(42) };
+        assert_eq!(gated(false, &mut probe), None);
+        assert_eq!(gated(true, &mut probe), Some(42));
+        assert_eq!(gated(false, &mut probe), None);
+        assert_eq!(reads, 1);
+        assert!(!cli_signed_in("claude", &creds(0)));
+        assert!(claude_valid_token(&creds(i64::MIN), 0).is_none());
     }
 
     #[test]
     fn sign_in_detection_per_cli_format() {
-        assert!(cli_signed_in("claude", &creds(0)));
+        assert!(cli_signed_in("claude", &creds(i64::MAX)));
         assert!(cli_signed_in("chatgpt", &json!({ "tokens": { "access_token": "a" } })));
         assert!(!cli_signed_in("chatgpt", &json!({ "OPENAI_API_KEY": null })));
         assert!(cli_signed_in("gemini", &json!({ "refresh_token": "r" })));

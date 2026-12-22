@@ -113,12 +113,6 @@ fn path<'a>(v: &'a Value, p: &str) -> Option<&'a Value> {
     Some(cur)
 }
 
-fn home_file(rel: &str) -> Option<Value> {
-    let home = std::env::var_os("USERPROFILE")?;
-    let text = std::fs::read_to_string(std::path::PathBuf::from(home).join(rel)).ok()?;
-    serde_json::from_str(&text).ok()
-}
-
 fn tier(key: &str, label: &str, percent: f64, resets_at: Option<String>, window_seconds: Option<f64>) -> Value {
     json!({
         "key": key,
@@ -158,7 +152,7 @@ fn parse_claude_usage(v: &Value) -> Value {
             tiers.push(usage_tier(key, label, None, None, Some(7.0 * 86400.0)));
         }
     }
-    json!({ "provider": "Claude", "plan": home_file(".claude/.credentials.json").and_then(|c| claude_plan(&c)), "tiers": tiers })
+    json!({ "provider": "Claude", "plan": Value::Null, "tiers": tiers })
 }
 
 /// The plan named in Claude Code's sign-in (`claudeAiOauth.subscriptionType`: « pro », « max »…), with Max's 5x / 20x
@@ -194,22 +188,18 @@ async fn fetch_claude(ctx: &Ctx) -> R<Outcome> {
     if let Some(token) = ctx.secret("claude_oauth_token") {
         return Ok(Outcome::Data(parse_claude_usage(&claude_oauth_usage(&token).await?)));
     }
-    if ctx.settings.providers.use_local_cli_credentials {
-        // Claude Code's own sign-in (~/.claude/.credentials.json), refreshed when expired.
-        if let Some(token) = accounts::claude_cli_token(&CLIENT, false).await? {
-            let usage = match claude_oauth_usage(&token).await {
-                // Revoked early (e.g. signed in elsewhere): rotate once and retry.
-                Err(err) if err.starts_with("HTTP 401") => {
-                    let fresh = accounts::claude_cli_token(&CLIENT, true).await?.ok_or(err)?;
-                    claude_oauth_usage(&fresh).await?
-                }
-                other => other?,
-            };
-            return Ok(Outcome::Data(parse_claude_usage(&usage)));
+    let session = ctx.secret("claude_session_key");
+    if session.is_none() && ctx.settings.providers.use_local_cli_credentials {
+        if let Some(creds) = accounts::cli_credentials(&ctx.app, "claude") {
+            if let Some(token) = accounts::claude_valid_token(&creds, Utc::now().timestamp_millis()) {
+                let mut usage = parse_claude_usage(&claude_oauth_usage(&token).await?);
+                usage["plan"] = json!(claude_plan(&creds));
+                return Ok(Outcome::Data(usage));
+            }
         }
     }
-    let Some(session) = ctx.secret("claude_session_key") else {
-        return Ok(Outcome::Unconfigured("Sign in with Claude (or add a session key / OAuth token) in Settings › Accounts".into()));
+    let Some(session) = session else {
+        return Ok(Outcome::Unconfigured("Sign in with Claude Code or add a session key in Settings".into()));
     };
     let cookie = format!("sessionKey={session}");
     let orgs = send_json(CLIENT.get("https://claude.ai/api/organizations").header("Cookie", &cookie)).await?;
@@ -237,7 +227,7 @@ async fn fetch_chatgpt(ctx: &Ctx) -> R<Outcome> {
     let mut token = ctx.secret("chatgpt_access_token");
     let mut account = ctx.secret("chatgpt_account_id");
     if token.is_none() && ctx.settings.providers.use_local_cli_credentials {
-        if let Some(auth) = home_file(".codex\\auth.json") {
+        if let Some(auth) = accounts::cli_credentials(&ctx.app, "chatgpt") {
             token = path(&auth, "tokens.access_token").and_then(|v| v.as_str()).map(String::from);
             account = account.or_else(|| path(&auth, "tokens.account_id").and_then(|v| v.as_str()).map(String::from));
         }
@@ -301,7 +291,7 @@ fn gemini_error(e: String) -> String {
 async fn fetch_gemini(ctx: &Ctx) -> R<Outcome> {
     let mut token = ctx.secret("gemini_oauth_token");
     if token.is_none() && ctx.settings.providers.use_local_cli_credentials {
-        if let Some(creds) = home_file(".gemini\\oauth_creds.json") {
+        if let Some(creds) = accounts::cli_credentials(&ctx.app, "gemini") {
             let expiry_ms = creds.get("expiry_date").and_then(num).unwrap_or(f64::MAX);
             if expiry_ms < Utc::now().timestamp_millis() as f64 {
                 return Err("Gemini CLI token expired. Run `gemini` once to refresh it".into());
@@ -450,7 +440,7 @@ async fn fetch_glm(ctx: &Ctx) -> R<Outcome> {
 
 /// A CLI that prints its own quota (`Usage::CliJson`): run it signed in as the user, parse stdout. No token is read.
 async fn fetch_cli_json(ctx: &Ctx, p: &'static accounts::AiProvider, args: &'static [&'static str], parse: fn(&Value) -> R<Value>) -> R<Outcome> {
-    if !ctx.settings.providers.use_local_cli_credentials {
+    if !ctx.settings.providers.use_local_cli_credentials || !ctx.app.settings().providers.use_local_cli_credentials {
         return Ok(Outcome::Unconfigured(format!("Turn on « Use local CLI credentials » in Settings › Accounts to read {}'s quota", p.name)));
     }
     let Some(exe) = accounts::find_cli(p.id) else {

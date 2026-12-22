@@ -183,6 +183,7 @@ pub fn import_bundle(db: &Db, bundle: &PortableBundle, backup_dir: Option<&Path>
     };
 
     let mut clean = bundle.clone();
+    super::settings::retain_local_choices(&mut clean.settings, db);
     let mut skipped_missing_paths = Vec::new();
 
     // Clear missing custom Start button image paths instead of keeping broken paths from another machine.
@@ -266,7 +267,8 @@ mod tests {
 
         let existing_exe = std::env::current_exe().unwrap();
         let src_db = Db::open_file(&root.join("src.db")).unwrap();
-        let s = Settings { theme: "aurora".into(), ..Settings::default() };
+        let mut s = Settings { theme: "aurora".into(), admin_keys: true, launch_at_login: true, ..Settings::default() };
+        s.providers.use_local_cli_credentials = true;
         src_db.kv_set("settings", &serde_json::to_string(&s).unwrap()).unwrap();
         src_db.kv_set("layout", r#"[{"widget":"clock","instance":"clock-1"}]"#).unwrap();
         src_db.kv_set("layout:DISPLAY1", r#"[{"widget":"weather","instance":"w-1"}]"#).unwrap();
@@ -296,7 +298,9 @@ mod tests {
         let report = import_from_file(&dst_db, &export_path, Some(&dst_dir)).unwrap();
         assert!(report.backup_path.as_ref().is_some_and(|p| p.exists() && p.file_name().unwrap().to_string_lossy().starts_with("lucent.db.backup-")));
         assert_eq!(report.skipped_missing_paths, vec![r"C:\NoSuchDir\MissingApp.exe", r"\\192.0.2.1\share\tool.exe"]);
-        assert_eq!(Settings::load(&dst_db).theme, "aurora");
+        let imported = Settings::load(&dst_db);
+        assert_eq!(imported.theme, "aurora");
+        assert!(!imported.providers.use_local_cli_credentials && !imported.launch_at_login && !imported.admin_keys);
         assert_eq!(
             serde_json::from_str::<Value>(&dst_db.kv_get("layout:DISPLAY1").unwrap()).unwrap(),
             serde_json::json!([{"widget": "weather", "instance": "w-1"}])

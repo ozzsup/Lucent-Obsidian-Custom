@@ -166,7 +166,7 @@ pub fn repair_from_persisted() {
 }
 
 fn state_file() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|appdata| PathBuf::from(appdata).join("lucent").join("appbars.json"))
+    std::env::var_os("APPDATA").map(|appdata| PathBuf::from(appdata).join(crate::storage::db::PROFILE_FOLDER).join("appbars.json"))
 }
 
 fn persist() {

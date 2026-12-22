@@ -167,6 +167,7 @@ struct PerDock {
     video: bool,
     /// The window that covers this screen (`keep_others`), 0 when none.
     cover: isize,
+    other_focus_max: Option<(Instant, RECT, bool)>,
     maximized: bool,
     /// Keeps the dock behind a fullscreen app through foreground flickers, and the window that hid it.
     hold: FullscreenHold,
@@ -275,7 +276,7 @@ fn any_maximized_on(monitor: RECT) -> bool {
             }
         }
         if let Some(info) = foreground_info(hwnd) {
-            if !desktop_in_front(Some(&info)) && !info.wallpaper && info.monitor == ctx.monitor {
+            if !desktop_in_front(Some(&info)) && !info.own_process && !info.wallpaper && info.monitor == ctx.monitor {
                 ctx.found = true;
                 return BOOL(0);
             }
@@ -312,7 +313,7 @@ fn any_snapped_on(monitor: RECT) -> bool {
             }
         }
         if let Some(info) = foreground_info(hwnd) {
-            if !desktop_in_front(Some(&info)) && !info.wallpaper && info.monitor == ctx.monitor {
+            if !desktop_in_front(Some(&info)) && !info.own_process && !info.wallpaper && info.monitor == ctx.monitor {
                 ctx.rects.push(info.rect);
             }
         }
@@ -429,7 +430,19 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
         for (i, (d, st)) in docks.iter().zip(per.iter_mut()).enumerate() {
             let edge = d.edge.unwrap_or(edge);
             // What hides the bar is the window in front; what keeps it stretched may sit behind it.
-            let front_max = maximized_on(fg.as_ref(), d.monitor);
+            // The foreground may be on a different screen. Inspect this monitor
+            // independently, with a bounded polling cost even during edge dwell.
+            let away = keep_others && hide_max && elsewhere(fg.as_ref(), d.monitor);
+            let behind = if away {
+                if st.other_focus_max.is_none_or(|(t,m,_)| m != d.monitor || now.duration_since(t) >= Duration::from_millis(240)) {
+                    st.other_focus_max = Some((now,d.monitor,any_maximized_on(d.monitor)));
+                }
+                st.other_focus_max.is_some_and(|(_,_,max)| max)
+            } else {
+                st.other_focus_max = None;
+                false
+            };
+            let front_max = maximized_on(fg.as_ref(), d.monitor) || behind;
             let maximized = if adaptive_keep_stretched || adaptive_split_stretch {
                 let transient_focus = fg.as_ref().is_none_or(|f| f.own_process);
                 let raw = if transient_focus {
@@ -462,13 +475,14 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                 }
             }
             // Only a maximized window hides it (no fullscreen app, no game): a long rest at the edge shows it.
-            let only_max = hide_max && front_max && !(hide_full && fullscreen) && !gaming;
+            let local_game = gaming && (!keep_others || fg.as_ref().is_some_and(|f| f.monitor == d.monitor));
+            let only_max = hide_max && front_max && !(hide_full && fullscreen) && !local_game;
             let mut full = (hide_full && fullscreen) || (hide_max && front_max);
-            full |= gaming && (!keep_others || fg.as_ref().is_some_and(|f| f.monitor == d.monitor));
+            full |= local_game;
             // No foreground or a Lucent window in front is no switch away from the game: the dock stays behind it while
             // it still covers the screen, and another app must stay in front a moment (games flicker focus as they load).
             let real = fg.as_ref().is_some_and(|f| !f.own_process);
-            if full && real {
+            if full && real && !away {
                 st.hold_hwnd = front.0 as isize;
             }
             let (rule, switched) = (full, real || st.hold_hwnd == 0 || !still_covers(st.hold_hwnd, d.monitor));
@@ -481,9 +495,9 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             fast |= full && !rule && switched;
             // Covered by a game on this screen while focus is on another one (`keep_others`).
             let mut covered_elsewhere = false;
-            if keep_others && docks.len() > 1 {
+            if keep_others {
                 if full {
-                    if real {
+                    if real && !away {
                         st.cover = front.0 as isize;
                     }
                 } else if st.cover != 0 && elsewhere(fg.as_ref(), d.monitor) && still_covers(st.cover, d.monitor) {
@@ -503,7 +517,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             // screen whose game is not in front (focus on another screen) gets its bar back at the edge.
             if keep {
                 full = false;
-            } else if full && ((reveal && covered_elsewhere) || only_max) {
+            } else if full && ((reveal && (covered_elsewhere || (fullscreen && !local_game))) || only_max) {
                 if let Some(c) = cursor {
                     let margin = (AUTO_HIDE_MARGIN * d.scale).round() as i32;
                     let at_edge = d.touches_reveal_edge(c, edge);
@@ -720,4 +734,43 @@ fn monitor_rects() -> Vec<(i32, i32, i32, i32, i32, i32, i32, i32)> {
         let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut out as *mut _ as isize));
     }
     out
+}
+
+// WINDOWPLACEMENT uses workspace coordinates. Keep showCmd, including minimized
+// and maximized state. Avoid restoring or activating foreign windows on the way.
+fn move_axis(x: i32, width: i32, old: (i32,i32), new: (i32,i32)) -> (i32,i32) {
+    let len = width.max(1).min((new.1-new.0).max(1));
+    let fraction = ((x-old.0) as f64 / (old.1-old.0-width).max(1) as f64).clamp(0.0,1.0);
+    let start = new.0 + ((new.1-new.0-len).max(0) as f64 * fraction).round() as i32;
+    (start, start+len)
+}
+
+pub fn move_to_next(raw: i64) -> Result<(), String> {
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, SetWindowPlacement, WINDOWPLACEMENT};
+    let hwnd = HWND(raw as _);
+    let mut monitors = monitor_rects();
+    if monitors.len() < 2 { return Ok(()); }
+    monitors.sort_unstable();
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    unsafe {
+        GetWindowPlacement(hwnd, &mut wp).map_err(|e| e.to_string())?;
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info).ok().map_err(|e| e.to_string())?;
+    }
+    let i = monitors.iter().position(|m| (m.0,m.1) == (info.rcMonitor.left,info.rcMonitor.top)).ok_or("Display disconnected")?;
+    let (a,b) = (monitors[i], monitors[(i+1) % monitors.len()]);
+    let rc = &mut wp.rcNormalPosition;
+    (rc.left,rc.right) = move_axis(rc.left,rc.right-rc.left,(a.0,a.0+a.6-a.4),(b.0,b.0+b.6-b.4));
+    (rc.top,rc.bottom) = move_axis(rc.top,rc.bottom-rc.top,(a.1,a.1+a.7-a.5),(b.1,b.1+b.7-b.5));
+    wp.ptMaxPosition = POINT { x: -1, y: -1 };
+    wp.ptMinPosition = wp.ptMaxPosition;
+    unsafe { SetWindowPlacement(hwnd, &wp) }.map_err(|e| e.to_string())
+}
+
+#[test]
+fn transfer_clamps_to_smaller_work_area_and_handles_negative_origins() {
+    assert_eq!(move_axis(960,960,(0,1920),(-1280,0)),(-960,0));
+    assert_eq!(move_axis(-1920,1920,(-1920,0),(0,1280)),(0,1280));
+    assert_eq!(move_axis(400,200,(0,1000),(1000,2200)),(1500,1700));
 }

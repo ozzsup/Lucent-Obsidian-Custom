@@ -693,7 +693,7 @@ export const es: Dictionary = {
   "sysmenu.bulge": "Efecto burbuja",
   "sysmenu.bulgeHint": "La barra se hincha bajo el cursor",
   "sysmenu.captureVisible": "Visible en capturas",
-  "sysmenu.captureVisibleHint": "El dock aparece en capturas y transmisiones; el cristal usa una imagen fija del escritorio",
+  "sysmenu.captureVisibleHint": "Muestra el dock en capturas y transmisiones. El color del cristal se adapta al fondo.",
   "winx.apps": "Aplicaciones instaladas",
   "winx.power-options": "Opciones de energía",
   "winx.eventvwr": "Visor de eventos",

@@ -95,6 +95,11 @@ pub fn restore(db: &Db, p: &Profile) -> Result<(), String> {
     for (k, v) in &p.data {
         match k.strip_prefix("note:") {
             Some(note) if NOTE_KEYS.contains(&note) => db.save_note(note, v).map_err(|e| e.to_string())?,
+            None if k == "settings" => {
+                let mut value = serde_json::from_str(v).map_err(|e| format!("Invalid profile settings: {e}"))?;
+                super::settings::retain_local_choices(&mut value, db);
+                db.kv_set(k, &value.to_string()).map_err(|e| e.to_string())?;
+            }
             None if KV_KEYS.contains(&k.as_str()) => db.kv_set(k, v).map_err(|e| e.to_string())?,
             // Unknown keys (a later version's) are skipped, never written blind.
             _ => {}

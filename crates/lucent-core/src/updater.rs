@@ -1,11 +1,5 @@
-//! Updates of the native app, Tauri-free: a manifest shaped like the Tauri updater's `latest.json`, with the
-//! installer's SHA-256 beside its minisign signature, read from this repository's releases. Signed with the same key as the Tauri releases.
-//!
-//! Only on demand (Settings › About); nothing here loops. The caller restores the taskbar, runs the verified
-//! installer and exits (`installer_args`). The minisign check is the caller's (`download`'s `signed`), so this crate
-//! keeps the Tauri app's dependency set.
+//! Manual, read-only upstream release comparison. No executable downloads or installation.
 
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -13,8 +7,6 @@ use serde_json::Value;
 
 /// The manifest: an asset of the latest GitHub release.
 pub const FEED: &str = "https://github.com/Ayoub-Yone/Lucent-Obsidian/releases/latest/download/latest.json";
-/// `plugins.updater.pubkey` of src-tauri/tauri.conf.json (minisign key id A6F52293A5FCBBB1).
-pub const PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEE2RjUyMjkzQTVGQ0JCQjEKUldTeHUveWxreUwxcG9sVElUNmU3dUwvL2x0UjU2bS94Z2xKNlQxOXpYL051Y1pjZUw1blZpNXcK";
 /// The manifest's platform entry.
 const PLATFORM: &str = "windows-x86_64";
 
@@ -112,37 +104,6 @@ pub async fn check(current: &str) -> Result<Option<Release>, CheckError> {
     Ok(newer(current, &r.version).then_some(r))
 }
 
-/// `%TEMP%\LucentObsidian_<version>_x64-setup.exe`.
-pub fn download_path(version: &str) -> PathBuf {
-    let safe: String = version.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')).collect();
-    std::env::temp_dir().join(format!("LucentObsidian_{safe}_x64-setup.exe"))
-}
-
-/// Downloads the installer, reporting `(received, total)` as it comes, then checks its SHA-256 and, with `signed`,
-/// its signature (`signed(bytes, base64 .sig)`, against `PUBKEY`). The file is written only once both match; a failed
-/// check leaves nothing on disk.
-pub async fn download(r: &Release, progress: impl Fn(u64, Option<u64>), signed: impl Fn(&[u8], &str) -> Result<(), String>) -> Result<PathBuf, String> {
-    let bytes = if is_url(&r.url) {
-        let mut resp = client()?.get(&r.url).send().await.map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?;
-        let total = resp.content_length();
-        let mut bytes = Vec::with_capacity(total.unwrap_or(0).min(256 << 20) as usize);
-        while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
-            bytes.extend_from_slice(&chunk);
-            progress(bytes.len() as u64, total);
-        }
-        bytes
-    } else {
-        let b = std::fs::read(&r.url).map_err(|e| format!("{}: {e}", r.url))?;
-        progress(b.len() as u64, Some(b.len() as u64));
-        b
-    };
-    verify(&bytes, r)?;
-    signed(&bytes, &r.signature)?;
-    let path = download_path(&r.version);
-    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
-    Ok(path)
-}
-
 /// SHA-256 of `bytes` against the release. Pure apart from the hash provider.
 pub fn verify(bytes: &[u8], r: &Release) -> Result<(), String> {
     let hash = hex(&sha256(bytes)?);
@@ -181,18 +142,6 @@ pub fn sha256(data: &[u8]) -> Result<[u8; 32], String> {
         r.map_err(|e| e.to_string())?;
     }
     Ok(out)
-}
-
-/// The installer's command line for an update: silent, then it starts the new version (`/RELAUNCH`, read by
-/// packaging/nsis/installer.nsi).
-pub fn installer_args() -> [&'static str; 2] {
-    ["/S", "/RELAUNCH"]
-}
-
-/// Starts the verified installer, detached. The caller has already restored the taskbar and released the mutex,
-/// and exits right after.
-pub fn launch_installer(path: &Path) -> Result<(), String> {
-    std::process::Command::new(path).args(installer_args()).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -236,9 +185,4 @@ mod tests {
         assert!(verify(b"", &r).is_ok());
     }
 
-    #[test]
-    fn downloads_are_named_after_the_installer() {
-        assert!(download_path("0.2.0").ends_with("LucentObsidian_0.2.0_x64-setup.exe"));
-        assert!(download_path("..\\..\\evil").ends_with("LucentObsidian_....evil_x64-setup.exe"));
-    }
 }

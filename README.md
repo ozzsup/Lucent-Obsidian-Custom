@@ -1,81 +1,43 @@
-# Lucent Obsidian
+# Lucent Obsidian Custom
 
-A glass bar that replaces the Windows 10 and 11 taskbar (x64). It is the next version of [Lucent](https://github.com/Ayoub-Yone/Lucent), rewritten as one native Rust program: no WebView, no browser engine.
+A Windows 10/11 x64 dock built on [Lucent Obsidian 3.0.26](https://github.com/Ayoub-Yone/Lucent-Obsidian/tree/d0f1c156ae74ae7d9313a38006f73b6f6f9d93f9). This independent fork keeps persistent shortcuts on the left and puts other running apps after a divider. It starts with a fresh, Russian-language layout. Choose another language in Settings or use `--lang en`.
 
-### [Download Lucent Obsidian for Windows](https://github.com/Ayoub-Yone/Lucent-Obsidian/releases/latest)
+## Using the dock
 
-1. On that page, under **Assets**, click `LucentObsidian_<version>_x64-setup.exe`.
-2. Run it. If SmartScreen warns you (the app is not signed), click **More info**, then **Run anyway**.
-3. The bar appears at the bottom of the screen. Press **Ctrl + Alt + Shift + R** at any time to get the Windows taskbar back.
+- Use **+** to choose an application or shortcut. You can also drop a file on the bar or right-click an app to pin or unpin it. Steam helper windows and versioned launcher paths are grouped with their pinned application.
+- Use the arrow on a window preview to send that window to the next monitor. The app menu also moves the first window in its group.
+- The bar hides over maximized or full-screen windows on their own display. Pause at the docked edge to reveal it. A game can suppress edge reveal. Maximized windows use the entire work area by default.
+- Click the time for a compact month grid. Wi-Fi, network rates, keyboard layout, case lighting and the Recycle Bin are separate tiles. Windows handles confirmation when emptying the bin.
+- **Visible in captures** keeps the dock available to screen sharing tools such as AnyDesk. It samples a narrow live strip beside the dock to avoid capturing the dock recursively. Colors are smoothed spatially and text contrast follows each tile. A strip is an approximation of the pixels under the dock. The explicit `--snapshot` option still freezes the backdrop.
 
-[Join the Discord](https://discord.gg/y2U57CQ5CC) · [Support the project on Ko-fi](https://ko-fi.com/ayoubyone)
+## Build and first run
 
-![The music player pulled off the bar, with live lyrics](docs/player.jpg)
-
-## What it does
-
-- **Music on the bar.** The bar takes the colours of the cover and moves with the sound. Pull the player off the bar to place it anywhere, stretch it, and show the synced lyrics.
-- **Volume by scrolling.** Turn the wheel over an app's icon or over the music to change that app's volume only.
-- **Pin by dragging.** Drag shortcuts (`.lnk` or `.url`), programs (`.exe`) or folders from the desktop or Explorer onto the bar. Release at the insertion marker to pin them. Keep the originals in place so the pins can open them.
-- **File Shelf.** Drop files directly on the shelf to keep them one click away.
-- **Games.** The bar hides in front of a game and gives its memory back while you play.
-- **Your look.** Thirteen themes in glass, stone and plain colours, your own picture or GIF as the Start button or as an app's icon, a bar on any edge and on every screen.
-- Pinned and open apps, search, calendar, weather, prayer times, system stats, clipboard history and the other widgets of Lucent.
-
-![The themes of Lucent Obsidian](docs/themes.jpg)
-
-## Coming from Lucent
-
-Press the update button in Lucent's Settings, or run the installer above. Lucent Obsidian takes its place: the old app is uninstalled and your settings, pinned apps, widgets and pictures are copied on the first start. The old data stays in `%APPDATA%\lucent` as a backup.
-
-If you installed Lucent with the `.msi` file, Windows asks for administrator rights to remove it.
-
-**Tray icons.** Drag an icon from Hidden icons to a gap between apps. A check mark shows where you can pin it. Press Esc or release away from the bar to cancel. Right-click a pinned icon to open its menu or remove it. Lucent remembers its position while the app is closed.
-
-For custom CSS and recipe import and export, see [Lucent 2.1.6](https://github.com/Ayoub-Yone/Lucent/releases/tag/v2.1.6).
-
-## Good to know
-
-- Windows 10 or 11, 64-bit. Live glass needs Windows 10 version 2004 or later; older builds keep a frosted surface.
-- **Ctrl + Alt + Shift + R** gives the Windows taskbar back at any time.
-- Updates: the app checks this repository's releases and installs one only when you ask for it. Each update is checked against a SHA-256 hash and a signature before it runs.
-- No telemetry. Your data stays in `%APPDATA%\lucent-obsidian`.
-- Lyrics are off by default: turning them on sends the title of the song that plays to [lrclib.net](https://lrclib.net).
-- 17 languages, Arabic, Persian and Hebrew right to left.
-
-## Verify the download
-
-Each release's notes give the SHA-256 hash of the installer. To compare:
+Use stable Rust for x64 Windows MSVC, Visual Studio C++ Build Tools and a Windows SDK. The repository contains source code. There is no installer or automatic installation from upstream releases.
 
 ```powershell
-Get-FileHash .\LucentObsidian_*_x64-setup.exe -Algorithm SHA256
+cargo build --locked --release --bin lucent-obsidian-custom
+cargo test --locked --workspace --exclude glyphon --no-run
 ```
 
-## Build from source
-
-Requirements: Windows 10 or 11 x64, Rust stable (MSVC), NSIS 3 for the installer.
+The executable is `target\release\lucent-obsidian-custom.exe` unless you set `CARGO_TARGET_DIR`. Save your work and exit any existing Lucent dock normally before trying it. The fork checks for a running Lucent instance and will refuse to compete for control of the taskbar. For a first look with the Windows taskbar still visible, run
 
 ```powershell
-cargo test --workspace
-cargo run --release -p lucent-app
-powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
+.\target\release\lucent-obsidian-custom.exe --keep-taskbar --lang en
 ```
 
-The build goes to `C:\BuildCache\lucent-optimized` (see `.cargo/config.toml`).
+A normal launch can hide the Windows taskbar. Use **Restore taskbar and exit** in the dock menu to exit. To go back to an older installation, exit the fork first, then start the original application. The fork stores data under `%APPDATA%\lucent-obsidian-custom`. It does not import an existing installation on startup. Launch at login is off by default.
 
-## Antivirus transparency
+## Privacy and integrations
 
-An unsigned installer is sometimes flagged by one or two antivirus heuristics. These are the sensitive system APIs the app uses, and why:
+This is desktop shell software. It can use DXGI screen capture, shell hooks, global shortcuts, notifications, clipboard features and network services. Review optional integrations before enabling them. Do not share your database, exported settings or unredacted diagnostics.
 
-| API | Why |
-|---|---|
-| DXGI desktop duplication, `WDA_EXCLUDEFROMCAPTURE` | The glass shows what is behind the bar. Frames stay in memory, never saved or sent. |
-| `SetWinEventHook` | Know which window comes to the front, to hide the bar in front of a fullscreen game. |
-| `SetWindowsHookEx` (mouse, keyboard) | The window animation on Minimize, the Windows key and Alt+Tab. Keys are never recorded. |
-| `SendInput` | Paste a clipboard item, media keys, the Windows key. |
-| `AddClipboardFormatListener` | Clipboard history. Copies from password managers are ignored. |
+Local AI CLI credential access requires explicit opt-in. Manual provider keys take precedence. Renew Claude credentials in the official CLI. Importing a layout or profile preserves local consent, elevation and startup choices. The update check only compares upstream releases on request.
 
-The app never reads or writes another program's memory and injects no code.
+The lighting widget is an optional client for **NightLighting**. It expects session events `Local\NightLighting.Trigger`, `Local\NightLighting.Day` and `Local\NightLighting.Night` and checks `HKCU\Software\NightLighting\Mode` for `Day` or `Night`. Without a compatible listener the control reports that it is unavailable. The hardware controller and device profiles are separate from this project.
+
+## Verification
+
+The [Windows checks](.github/workflows/build.yml) build the binary and run selected tests without taking over a desktop. The repository also contains upstream tests for real hardware and desktop APIs. Review their scope before running the full suite. Remote capture, display changes, hardware lighting and shell behavior need a Windows desktop test before deployment.
 
 ## Contributors
 

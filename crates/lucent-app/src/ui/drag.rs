@@ -46,7 +46,25 @@ pub fn order_apps(apps: Vec<AppEntry>, order: &[String], max: usize) -> Vec<AppE
         let by_exe = |exe: &String| order.iter().position(|o| exe_matches(o, exe));
         order.iter().position(|o| *o == a.id).or_else(|| a.exe_path.as_ref().filter(|_| !a.id.to_ascii_lowercase().starts_with("shell:")).and_then(by_exe))
     };
-    order_by(apps, place, max)
+    let mut sorted = order_by(apps, place, 0);
+    sorted.sort_by_key(|a| !is_persistent(a));
+    if max > 0 { sorted.truncate(max); }
+    sorted
+}
+
+// A tray shortcut is a persistent pin too, although it has no launch path.
+pub fn is_persistent(a: &AppEntry) -> bool {
+    a.pinned_path.is_some() || a.id.starts_with("tray-item:")
+}
+
+#[test]
+fn pinned_apps_precede_running_even_after_saved_drag_order() {
+    let app = |id: &str, pinned: bool| AppEntry {
+        id:id.into(), name:id.into(), exe_path:None, icon_key:id.into(), pinned_path:pinned.then(|| id.into()),
+        launch_path:None, windows:vec![], is_active:false
+    };
+    let list=order_apps(vec![app("run",false),app("steam",true),app("tray-item:clock",false)],&["run".into(),"steam".into()],2);
+    assert_eq!([list[0].id.as_str(),list[1].id.as_str()],["steam","tray-item:clock"]);
 }
 
 /// `items` sorted by their `place`, those without one after in their own order; `max` > 0 keeps the first ones.

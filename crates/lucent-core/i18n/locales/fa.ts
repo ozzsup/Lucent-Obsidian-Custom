@@ -693,7 +693,7 @@ export const fa: Dictionary = {
   "sysmenu.bulge": "جلوه برآمدگی",
   "sysmenu.bulgeHint": "نوار زیر نشانگر برآمده می‌شود",
   "sysmenu.captureVisible": "قابل مشاهده در ضبط‌ها",
-  "sysmenu.captureVisibleHint": "داک را در اسکرین‌شات‌ها و پخش زنده نشان می‌دهد؛ شیشه از یک عکس ثابت دسکتاپ استفاده می‌کند",
+  "sysmenu.captureVisibleHint": "داک در اسکرین‌شات‌ها و پخش زنده دیده می‌شود و رنگ شیشه با پس‌زمینه تغییر می‌کند",
   "winx.apps": "برنامه‌های نصب‌شده",
   "winx.power-options": "گزینه‌های انرژی",
   "winx.eventvwr": "نمایشگر رویداد",

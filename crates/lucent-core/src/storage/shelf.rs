@@ -1,5 +1,5 @@
 //! File shelf (« Étagère »): paths held in `kv.file_shelf`. The entries are the real files, where they are: adding or
-//! taking one off the shelf touches nothing. A dropped text becomes a real `.txt` file in `Documents\Lucent`.
+//! taking one off the shelf touches nothing. A dropped text becomes a real `.txt` file in `Documents\Lucent Custom`.
 //! Only `rename` and `recycle` change a file, when the user asks.
 
 use crate::storage::db::Db;
@@ -54,14 +54,14 @@ pub fn add(db: &Db, added: Vec<String>) -> Result<Vec<ShelfItem>, String> {
     save(db, &merged(paths(db), ok))
 }
 
-/// Where dropped texts are kept: `Documents\Lucent` (the real Documents folder, OneDrive's too).
+/// Where dropped texts are kept: `Documents\Lucent Custom` (the real Documents folder, OneDrive's too).
 fn texts_dir() -> Option<std::path::PathBuf> {
     use windows::Win32::UI::Shell::{FOLDERID_Documents, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
     unsafe {
         let p = SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT, None).ok()?;
         let dir = p.to_string().ok();
         windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
-        dir.map(|d| std::path::Path::new(&d).join("Lucent"))
+        dir.map(|d| std::path::Path::new(&d).join("Lucent Custom"))
     }
 }
 

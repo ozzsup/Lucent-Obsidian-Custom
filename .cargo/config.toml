@@ -1,8 +1,4 @@
-[build]
-# Build output outside the synced vault, like src-tauri (C:/BuildCache/lucent).
-target-dir = "C:/BuildCache/lucent-optimized"
-
 # The C runtime is linked in (like tauri-build's static VC runtime): a fresh Windows without the VC++ redistributable
-# still starts lucent-obsidian.exe.
+# still starts lucent-obsidian-custom.exe.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]

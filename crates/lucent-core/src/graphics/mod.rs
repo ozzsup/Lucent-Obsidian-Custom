@@ -42,8 +42,8 @@ pub fn start(sink: Sink) {
 }
 
 /// Enable the capture for the current theme / settings. `dock_hwnd`: the window excluded from capture.
-pub fn configure(dock_hwnd: Option<isize>, liquid_glass: bool, snapshot: bool, all_monitors: bool) {
-    dxgi_capture::set_snapshot(snapshot);
+pub fn configure(dock_hwnd: Option<isize>, liquid_glass: bool, snapshot: bool, visible: bool, all_monitors: bool) {
+    dxgi_capture::set_snapshot(snapshot, visible);
     dxgi_capture::set_enabled(dock_hwnd, liquid_glass);
     dxgi_capture::set_extra_enabled(all_monitors);
 }

@@ -27,6 +27,9 @@ pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
         "storage" => metric(Kind::Storage),
         "top-cpu" => Some(Box::new(Top { cpu: true, clear: ClearRam::default() })),
         "top-ram" => Some(Box::new(Top { cpu: false, clear: ClearRam::default() })),
+        "pin-add" => Some(Box::new(AddPin)),
+        "pc-lighting" => Some(Box::new(Lighting::default())),
+        "recycle-bin" => Some(Box::new(Recycle::default())),
         "keyboard" => Some(Box::new(Keyboard)),
         "quick-toggles" => Some(Box::new(Toggles::default())),
         "wifi" => Some(Box::new(Wifi::default())),
@@ -583,10 +586,142 @@ impl DockWidget for Top {
     }
 }
 
+fn local(cx: &Cx, en: &'static str, ru: &'static str) -> &'static str {
+    if cx.lang == lucent_core::i18n::Lang::Ru { ru } else { en }
+}
+
+struct AddPin;
+impl DockWidget for AddPin {
+    fn width(&mut self, _: &Cx, _: &mut dyn Measure, _: Span, _: &Size) -> f32 { 28.0 }
+    fn tile(&mut self, ui: &mut Ui, r: [f32;4], _: Span) {
+        if ui.card(r,true) { ui.act(Act::PickPin); }
+        ui.glyph(glyph::ADD,12.0,r[0]+r[2]*0.5,r[1]+r[3]*0.5,ui.cx.theme.text);
+    }
+}
+
+#[derive(Default)]
+struct Lighting {
+    night: Option<bool>,
+    checked: Option<Instant>,
+    pending: Option<std::sync::mpsc::Receiver<Result<bool, String>>>,
+}
+
+impl DockWidget for Lighting {
+    fn width(&mut self, _: &Cx, _: &mut dyn Measure, _: Span, _: &Size) -> f32 { 40.0 }
+
+    fn tile(&mut self, ui: &mut Ui, r: [f32; 4], _: Span) {
+        use lucent_core::win32::pc_lighting;
+        use std::sync::mpsc::TryRecvError;
+        let cx = ui.cx;
+        let missing = local(cx, "NightLighting unavailable", "NightLighting недоступен");
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => (),
+                res => {
+                    let mode = res.ok().and_then(Result::ok);
+                    self.night = mode;
+                    self.pending = None;
+                    self.checked = Some(Instant::now());
+                    let label = match mode {
+                        Some(true) => local(cx, "Night mode", "Ночной режим"),
+                        Some(false) => local(cx, "Day mode", "Дневной режим"),
+                        None => missing,
+                    };
+                    ui.act(Act::Toast(crate::toast::Toast::new("pc-lighting", "system", label, None)));
+                }
+            }
+        } else if self.checked.is_none_or(|t| t.elapsed().as_secs() >= 1) {
+            self.night = pc_lighting::current_night();
+            self.checked = Some(Instant::now());
+        }
+        if ui.card(r, true) && self.pending.is_none() {
+            if let Some(night) = self.night {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.pending = Some(rx);
+                let _ = std::thread::Builder::new().name("lighting".into()).spawn(move || {
+                    let _ = tx.send(pc_lighting::set_night(!night));
+                });
+            } else {
+                ui.act(Act::Toast(crate::toast::Toast::new("pc-lighting", "system", missing, None)));
+            }
+        }
+        let x = r[0] + r[2] * 0.5;
+        let y = r[1] + r[3] * 0.5;
+        let (icon, mut color) = match self.night {
+            Some(true) => (glyph::MOON, PURPLE),
+            Some(false) => (glyph::SUN, AMBER),
+            None => (glyph::MOON, cx.theme.muted),
+        };
+        if self.pending.is_some() { color[3] *= 0.55; }
+        let mut wash = color;
+        wash[3] *= 0.16;
+        let d = 31.0_f32.min(r[3]).min(r[2]);
+        ui.quad(lucent_render::Quad::new(x-d/2.0,y-d/2.0,d,d,wash).radius(d/2.0));
+        ui.glyph(icon, 15.0, x, y, color);
+    }
+
+    fn tick(&self, _: &Cx, _: bool) -> Option<f32> {
+        Some(if self.pending.is_some() { 0.08 } else { 1.0 })
+    }
+}
+
+#[derive(Default)]
+struct Recycle {
+    checked: Option<Instant>,
+    count: Option<u64>,
+    pending: Option<std::sync::mpsc::Receiver<Option<u64>>>,
+}
+
+impl DockWidget for Recycle {
+    fn width(&mut self, _: &Cx, _: &mut dyn Measure, _: Span, _: &Size) -> f32 { 42.0 }
+
+    fn tile(&mut self, ui: &mut Ui, r: [f32; 4], _: Span) {
+        use windows::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
+        if let Some(rx) = &self.pending {
+            if let Ok(count) = rx.try_recv() {
+                self.count = count;
+                self.pending = None;
+            }
+        } else if self.checked.is_none_or(|t| t.elapsed().as_secs() >= 30) {
+            self.checked = Some(Instant::now());
+            let (tx, rx) = std::sync::mpsc::channel();
+            if std::thread::Builder::new().name("recycle-size".into()).spawn(move || {
+                let mut info = SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+                let n = unsafe { SHQueryRecycleBinW(windows::core::PCWSTR::null(), &mut info) }
+                    .ok().and_then(|_| u64::try_from(info.i64NumItems).ok());
+                let _ = tx.send(n);
+            }).is_ok() { self.pending = Some(rx); }
+        }
+        if ui.card(r, true) { ui.toggle_flyout = true; self.checked = None; }
+        ui.glyph(glyph::DELETE, 17.0, r[0]+r[2]/2.0, r[1]+r[3]/2.0, ui.cx.theme.text);
+    }
+
+    fn tick(&self, _: &Cx, _: bool) -> Option<f32> { Some(if self.pending.is_some() { 0.25 } else { 30.0 }) }
+    fn flyout_width(&self, _: &Cx) -> Option<f32> { Some(224.0) }
+
+    fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
+        let open = local(ui.cx, "Open Recycle Bin", "Открыть корзину");
+        let empty = local(ui.cx, "Empty Recycle Bin…", "Очистить корзину…");
+        let title = self.count.map_or_else(|| open.to_owned(), |n| format!("{open} ({n})"));
+        for (i, label) in [title.as_str(), empty].iter().enumerate() {
+            let row = [r[0], r[1] + i as f32 * 36.0, r[2], 36.0];
+            if ui.row(row) {
+                if i == 0 { ui.act(Act::OpenTarget("recycle-bin".into())); }
+                else { ui.act(Act::EmptyRecycleBin); }
+                ui.close_flyout = true;
+            }
+            ui.label(label, 12.0, 500, r[0]+8.0, r[2]-16.0, row[1]+18.0, Align::Start, ui.cx.theme.text);
+        }
+        72.0
+    }
+}
+
 /// The input language; click: the installed keyboards, a pick switches the foreground app to it.
 struct Keyboard;
 
 impl DockWidget for Keyboard {
+    fn width(&mut self, _: &Cx, _: &mut dyn Measure, _: Span, _: &Size) -> f32 { 34.0 }
+
     fn tile(&mut self, ui: &mut Ui, r: [f32; 4], _span: Span) {
         let cx = ui.cx;
         if ui.card(r, true) {
@@ -594,12 +729,7 @@ impl DockWidget for Keyboard {
         }
         let code = cx.data.sample().map(|s| text(s, "keyboardLayout")).filter(|s| !s.is_empty()).unwrap_or("–");
         let cy = r[1] + r[3] / 2.0;
-        let w = text_w(ui.m, code, cx.size.font, 600);
-        let total = 15.0 + 6.0 + w;
-        let x = r[0] + (r[2] - total) / 2.0;
-        let (gx, tx) = if cx.rtl { (x + total - 7.5, x) } else { (x + 7.5, x + 21.0) };
-        ui.glyph(glyph::KEYBOARD, 15.0, gx, cy, cx.theme.muted);
-        ui.label_ltr(code, cx.size.font, 600, tx, w + 1.0, cy, Align::Start, cx.theme.text);
+        ui.label_ltr(code, 10.5, 600, r[0], r[2], cy, Align::Center, cx.theme.text);
     }
 
     fn flyout_width(&self, _cx: &Cx) -> Option<f32> {

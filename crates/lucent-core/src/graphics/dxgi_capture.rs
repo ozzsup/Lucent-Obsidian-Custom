@@ -67,6 +67,8 @@ use crate::win32::{exit_log, from_wide, wide};
 static LAST_ERROR: AtomicI32 = AtomicI32::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// « Visible dans les captures »: the dock glass refracts one snapshot instead of the live desktop.
+// Separate live, capture-visible glass from the explicit frozen CLI mode.
+static VISIBLE: AtomicBool = AtomicBool::new(false);
 static SNAPSHOT: AtomicBool = AtomicBool::new(false);
 /// The snapshot for the current rect is taken: the dock is capturable again and nothing is duplicated.
 static SNAP_DONE: AtomicBool = AtomicBool::new(false);
@@ -301,7 +303,7 @@ pub fn screenshot_key() {
 /// Lucent's windows show in captures for `time` from now, their glass on the last picture: live, it would show the bar
 /// itself. With « Visible dans les captures » they already do.
 fn hold_shot(time: Duration) {
-    if SNAPSHOT.load(Ordering::SeqCst) {
+    if VISIBLE.load(Ordering::SeqCst) || SNAPSHOT.load(Ordering::SeqCst) {
         return;
     }
     let until = Instant::now() + time;
@@ -364,6 +366,7 @@ fn is_snipping_tool(exe: &str) -> bool {
 
 /// Set `wanted` on `raw` if it differs; true when it changed.
 fn set_affinity(raw: isize, wanted: WINDOW_DISPLAY_AFFINITY) -> bool {
+    let wanted = if VISIBLE.load(Ordering::SeqCst) { WDA_NONE } else { wanted };
     let hwnd = HWND(raw as *mut core::ffi::c_void);
     unsafe {
         let mut current = 0u32;
@@ -574,8 +577,11 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
         }
         if let Some(texture) = &frame.texture {
             let watch = cap.dock_read.map_or(local, |read| union(&read, &local));
+                        let watch = if VISIBLE.load(Ordering::SeqCst) {
+                            projected_band(cap.desktop,local,inner_rect(&local,&pill)).unwrap_or(watch)
+                        } else { watch };
             if force || frame.changed(&watch) || (frame.presented() && cap.read_at.elapsed() >= STALE_READ) {
-                if let Ok(seq) = cap.read_region(texture, &local, inner_rect(&local, &pill), 0, &slot.frame) {
+                if let Ok(seq) = cap.read_region(texture, &local, inner_rect(&local, &pill), 0, &slot.frame, !overlay) {
                     cap.dock_read = Some(local);
                     cap.read_at = Instant::now();
                     if force {
@@ -629,8 +635,10 @@ pub fn retake_snapshot_soon() {
 }
 
 /// « Visible dans les captures » on / off.
-pub fn set_snapshot(enabled: bool) {
-    if SNAPSHOT.swap(enabled, Ordering::SeqCst) == enabled {
+pub fn set_snapshot(enabled: bool, visible: bool) {
+    let visible = visible && !enabled;
+    let changed = VISIBLE.swap(visible, Ordering::SeqCst) != visible;
+    if SNAPSHOT.swap(enabled, Ordering::SeqCst) == enabled && !changed {
         return;
     }
     SNAP_DONE.store(false, Ordering::SeqCst);
@@ -656,6 +664,79 @@ fn rearm_panel() {
     }
     *PANEL_EXCLUDED_AT.lock() = Instant::now();
     PANEL_FORCE.store(true, Ordering::SeqCst);
+}
+
+/// Project the pill onto a thin band on the side with more desktop available. Keep the
+/// sampling pixels beyond its shadow and animated bulge, including at the monitor edge.
+fn adjacent_backdrop(bounds: RECT, pill: RECT) -> Option<(RECT, RECT)> {
+    const CLEARANCE: i32 = 44;
+    const STRIP: i32 = 20;
+    let (source, projected) = if pill.right - pill.left >= pill.bottom - pill.top {
+        let (top, bottom) = if pill.top - bounds.top >= bounds.bottom - pill.bottom {
+            let end = pill.top - CLEARANCE;
+            ((end - STRIP).max(bounds.top), end)
+        } else {
+            let start = pill.bottom + CLEARANCE;
+            (start, (start + STRIP).min(bounds.bottom))
+        };
+        (RECT { top, bottom, ..bounds }, RECT { top, bottom, ..pill })
+    } else {
+        let (left, right) = if pill.left - bounds.left >= bounds.right - pill.right {
+            let end = pill.left - CLEARANCE;
+            ((end - STRIP).max(bounds.left), end)
+        } else {
+            let start = pill.right + CLEARANCE;
+            (start, (start + STRIP).min(bounds.right))
+        };
+        (RECT { left, right, ..bounds }, RECT { left, right, ..pill })
+    };
+    (source.right - source.left >= 4 && source.bottom - source.top >= 4).then_some((source, projected))
+}
+
+// Keep the full-size frame's origin and inner rectangle. Only a narrow strip
+// outside the dock is read back. Two sliding averages soften abrupt window edges.
+fn projected_band(desktop: RECT, local: RECT, inner: [u32;4]) -> Option<RECT> {
+    let [x,y,w,h] = inner.map(|v| v as i32);
+    let bounds = RECT { left: 0, top: 0, right: desktop.right-desktop.left, bottom: desktop.bottom-desktop.top };
+    let pill = RECT { left: local.left+x, top: local.top+y, right: local.left+x+w, bottom: local.top+y+h };
+    let (strip, _) = adjacent_backdrop(bounds, pill)?;
+    Some(if w >= h { RECT {left: local.left, right: local.right, ..strip} }
+         else { RECT {top: local.top, bottom: local.bottom, ..strip} })
+}
+
+fn smooth_line(mut colors: Vec<[u32;3]>, thickness: u32) -> Vec<[u8;4]> {
+    let n = colors.len();
+    let mut tmp = vec![[0u32;3];n];
+    for row in &mut colors { for value in row { *value /= thickness; } }
+    for _ in 0..2 {
+        let mut sum = [0u32;3];
+        let (mut lo,mut hi)=(0,0);
+        for (i,pixel) in tmp.iter_mut().enumerate() {
+            while hi < (i+17).min(n) {
+                for (j,v) in sum.iter_mut().enumerate() { *v += colors[hi][j]; }
+                hi += 1;
+            }
+            while lo+16 < i {
+                for (j,v) in sum.iter_mut().enumerate() { *v -= colors[lo][j]; }
+                lo += 1;
+            }
+            *pixel = sum.map(|v| v / (hi-lo) as u32);
+        }
+        std::mem::swap(&mut tmp,&mut colors);
+    }
+    colors.into_iter().map(|[b,g,r]|[b as u8,g as u8,r as u8,255]).collect()
+}
+
+#[test]
+fn visible_band_stays_outside_dock_and_smooths_boundaries() {
+    let desktop = RECT {left:-1920,top:0,right:0,bottom:1080};
+    for (x,y,w,h) in [(0,0,1900,60),(0,1020,1900,60),(0,0,64,1000),(1856,0,64,1000)] {
+        let band = projected_band(desktop,RECT {left:0,top:0,right:1920,bottom:1080},[x,y,w,h]).unwrap();
+        assert!(band.bottom<=y as i32 || band.top>=(y+h) as i32 || band.left>=(x+w) as i32 || band.right<=x as i32);
+    }
+    let line = smooth_line((0..180).map(|i|[if i<90 {0} else {255*20};3]).collect(),20);
+    assert_eq!((line[0][0],line[179][0]),(0,255));
+    assert!(line.windows(2).all(|p| p[1][0]>=p[0][0] && p[1][0]-p[0][0] <= 9));
 }
 
 fn inflate(rect: &RECT, by: i32) -> RECT {
@@ -1129,17 +1210,20 @@ impl Capture {
     /// DWM report the dock rect as dirty even though the dock is excluded from the captured image,
     /// so without it every published frame would trigger a repaint, which triggers a "changed"
     /// frame, and so on at `MAX_FPS` forever.
-    fn read_region(&mut self, frame_tex: &ID3D11Texture2D, local: &RECT, inner: [u32; 4], slot: usize, target: &Mutex<FrameBuffer>) -> Result<Option<u64>, String> {
+    fn read_region(&mut self, frame_tex: &ID3D11Texture2D, local: &RECT, inner: [u32; 4], slot: usize, target: &Mutex<FrameBuffer>, dock: bool) -> Result<Option<u64>, String> {
         let w = (local.right - local.left) as u32;
         let h = (local.bottom - local.top) as u32;
-        let staging = self.staging_for(slot, w, h)?;
+        let project = dock && VISIBLE.load(Ordering::SeqCst);
+        let source = if project {
+            let Some(strip) = projected_band(self.desktop,*local,inner) else { return Ok(None) };
+            strip
+        } else { *local };
+        let sw = (source.right-source.left) as u32;
+        let sh = (source.bottom-source.top) as u32;
+        let staging = self.staging_for(slot, sw, sh)?;
         let region = D3D11_BOX {
-            left: local.left as u32,
-            top: local.top as u32,
-            front: 0,
-            right: local.right as u32,
-            bottom: local.bottom as u32,
-            back: 1,
+            left: source.left as u32, top: source.top as u32, front: 0,
+            right: source.right as u32, bottom: source.bottom as u32, back: 1,
         };
         unsafe {
             self.screen.context.CopySubresourceRegion(&staging, 0, 0, 0, 0, frame_tex, 0, Some(&region));
@@ -1149,8 +1233,33 @@ impl Capture {
             let mut frame = target.lock();
             let src = mapped.pData as *const u8;
             let row = |y: usize| std::slice::from_raw_parts(src.add(y * mapped.RowPitch as usize), row_bytes);
-            let same_size = frame.seq != 0 && frame.inner == inner && frame.width == w && frame.height == h && frame.bgra.len() == row_bytes * h as usize;
-            if same_size {
+            let same_size = frame.seq != 0 && frame.origin == [self.desktop.left + local.left, self.desktop.top + local.top] && frame.inner == inner && frame.width == w && frame.height == h && frame.bgra.len() == row_bytes * h as usize;
+            if project {
+                let horizontal = inner[2] >= inner[3];
+                let mut sums = vec![[0u32;3]; if horizontal { sw } else { sh } as usize];
+                for y in 0..sh as usize {
+                    let pixels = std::slice::from_raw_parts(src.add(y*mapped.RowPitch as usize), sw as usize*4);
+                    for (x, px) in pixels.chunks_exact(4).enumerate() {
+                        let sum = &mut sums[if horizontal { x } else { y }];
+                        for j in 0..3 { sum[j] += px[j] as u32; }
+                    }
+                }
+                let line = smooth_line(sums, if horizontal { sh } else { sw });
+                let unchanged = same_size && if horizontal {
+                    frame.bgra[..row_bytes] == *line.as_flattened()
+                } else {
+                    frame.bgra.chunks_exact(row_bytes).zip(&line).all(|(row,p)| row[..4] == *p)
+                };
+                if unchanged {
+                    self.screen.context.Unmap(&staging, 0);
+                    return Ok(None);
+                }
+                frame.bgra.resize(row_bytes*h as usize, 0);
+                for (y,out) in frame.bgra.chunks_exact_mut(row_bytes).enumerate() {
+                    if horizontal { out.copy_from_slice(line.as_flattened()); }
+                    else { for px in out.chunks_exact_mut(4) { px.copy_from_slice(&line[y]); } }
+                }
+            } else if same_size {
                 // One read of the mapped texture: only the rows from the first different one down are copied.
                 let first_diff = frame.bgra.chunks_exact(row_bytes).enumerate().find_map(|(y, old)| (old != row(y)).then_some(y));
                 let Some(y0) = first_diff else {
@@ -1343,7 +1452,7 @@ pub fn start(sink: Sink) {
                     Some((cap.local_rect(&wide)?, cap.local_rect(&rect)?))
                 });
                 // Settings: exactly its own rect (clamped to this output).
-                let panel_region = panel.and_then(|rect| cap.local_rect(&rect).map(|local| (local, rect)));
+                let panel_region = panel.filter(|_| !VISIBLE.load(Ordering::SeqCst) || !PANEL_DONE.load(Ordering::SeqCst)).and_then(|rect| cap.local_rect(&rect).map(|local| (local, rect)));
                 if dock_region.is_none() {
                     // Not read meanwhile (Settings alone keeps the duplication): the dock frame may go stale.
                     cap.dock_read = None;
@@ -1414,8 +1523,11 @@ pub fn start(sink: Sink) {
                 if let (Some(texture), Some((local, pill))) = (frame.texture.as_ref(), dock_region) {
                     // After a republish the frame still holds the older region: a change in either refreshes it.
                     let watch = cap.dock_read.map_or(local, |read| union(&read, &local));
+                        let watch = if VISIBLE.load(Ordering::SeqCst) {
+                            projected_band(cap.desktop,local,inner_rect(&local,&pill)).unwrap_or(watch)
+                        } else { watch };
                     if dock_force || frame.changed(&watch) || (frame.presented() && cap.read_at.elapsed() >= STALE_READ) {
-                        match cap.read_region(texture, &local, inner_rect(&local, &pill), 0, &LATEST) {
+                        match cap.read_region(texture, &local, inner_rect(&local, &pill), 0, &LATEST, true) {
                             Ok(seq) => {
                                 cap.dock_read = Some(local);
                                 cap.read_at = Instant::now();
@@ -1462,7 +1574,7 @@ pub fn start(sink: Sink) {
                                 }
                                 // « Visible dans les captures »: still taken, the panel's window shows in screenshots
                                 // again until it moves. Otherwise it stays excluded and its glass stays live.
-                                if panel_force && SNAPSHOT.load(Ordering::SeqCst) {
+                                if panel_force && (VISIBLE.load(Ordering::SeqCst) || SNAPSHOT.load(Ordering::SeqCst)) {
                                     PANEL_DONE.store(true, Ordering::SeqCst);
                                     release_panel(PANEL_HWND.load(Ordering::SeqCst));
                                 }
@@ -1543,7 +1655,7 @@ mod tests {
             let frame = screen.next(&mut cap.seen, 500).expect("frame");
             let out = Mutex::new(FrameBuffer::empty());
             let local = cap.local_rect(&rect).expect("on screen");
-            cap.read_region(frame.texture.as_ref().expect("texture"), &local, [0, 0, 200, 100], 0, &out).expect("read");
+            cap.read_region(frame.texture.as_ref().expect("texture"), &local, [0, 0, 200, 100], 0, &out, true).expect("read");
             out.into_inner().bgra
         };
         let mut a = Capture::create(&rect).expect("first");

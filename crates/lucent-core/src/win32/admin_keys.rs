@@ -20,7 +20,7 @@ use super::win_key::WINKEY_FLAG;
 
 /// `--lucent-admin-keys on | off`, run elevated.
 pub const SETUP_FLAG: &str = "--lucent-admin-keys";
-const TASK: &str = "Lucent Obsidian Keys";
+const TASK: &str = "Lucent Custom Keys";
 const EXE: &str = "lucent-obsidian-keys.exe";
 /// The copy in Program Files outlives updates of the app: raise this when the helper's arguments, keys or events change,
 /// and an older copy is left alone (`outdated`: the normal helper takes over, and a toast offers the update).
@@ -31,7 +31,7 @@ const PROTOCOL_FILE: &str = "protocol.txt";
 const READY_WAIT_MS: u32 = 4000;
 
 fn event_name(kind: &str, dock_pid: u32) -> HSTRING {
-    HSTRING::from(format!("Local\\LucentObsidianKeys-{dock_pid}-{kind}"))
+    HSTRING::from(format!("Local\\LucentCustomKeys-{dock_pid}-{kind}"))
 }
 
 /// Dock process: the helper's `ack` event while an elevated helper runs (0: none).
@@ -183,7 +183,7 @@ pub fn set(on: bool) -> Result<(), String> {
     }
 }
 
-/// `%ProgramFiles%\Lucent Obsidian Keys`, asked of Windows (the environment variable can be changed by any program).
+/// `%ProgramFiles%\Lucent Custom Keys`, asked of Windows (the environment variable can be changed by any program).
 fn folder() -> Result<PathBuf, String> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
@@ -285,7 +285,7 @@ mod tests {
 
     #[test]
     fn the_task_runs_only_the_helper_and_its_names_are_escaped() {
-        let x = task_xml("PC\\Tom & <Ann>", r"C:\Program Files\Lucent Obsidian Keys\lucent-obsidian-keys.exe");
+        let x = task_xml("PC\\Tom & <Ann>", r"C:\Program Files\Lucent Custom Keys\lucent-obsidian-keys.exe");
         assert!(x.contains("<UserId>PC\\Tom &amp; &lt;Ann&gt;</UserId>"));
         assert!(x.contains("<Arguments>--lucent-winkey $(Arg0)</Arguments>") && x.contains("HighestAvailable"));
     }

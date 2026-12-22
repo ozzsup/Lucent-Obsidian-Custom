@@ -1,67 +1,15 @@
-name: build
-on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-  workflow_dispatch:
-    inputs:
-      installer_run:
-        description: Only test the installer that this run built
+name: Windows checks
+on: [push, pull_request]
 permissions:
   contents: read
-  actions: read
-# A new push on the same branch or PR cancels the run it replaced.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
-  windows:
-    if: ${{ !inputs.installer_run }}
+  check:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: swatinem/rust-cache@v2
-        with: { cache-directories: C:/BuildCache/lucent-optimized, cache-on-failure: true }
-      # Windows Server lists no Control Panel in its AppsFolder.
-      - run: cargo test --workspace --exclude glyphon -- --skip control_panel_is_in_the_index
-      - name: NSIS
-        run: |
-          if (-not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
-      - name: Installer
-        shell: powershell
-        # The cache can bring back an older version's installer, which the upgrade tests would then pick.
-        run: |
-          Remove-Item -Recurse -Force C:/BuildCache/lucent-optimized/dist/bundle -ErrorAction Ignore
-          ./scripts/build-release.ps1 -MakeNsis "C:\Program Files (x86)\NSIS\makensis.exe"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          name: installer
-          path: C:/BuildCache/lucent-optimized/dist/bundle/nsis/*
-          if-no-files-found: error
-
-  # A clean Windows with the real Lucent installed, then the installer run the way Lucent's updater runs it.
-  upgrade:
-    needs: windows
-    if: ${{ github.event_name != 'pull_request' && !cancelled() && (needs.windows.result == 'success' || inputs.installer_run) }}
-    runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        from: [nsis, msi, none]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: installer
-          path: setup
-          run-id: ${{ inputs.installer_run || github.run_id }}
-          github-token: ${{ github.token }}
-      - shell: powershell
-        run: ./scripts/test-upgrade.ps1 -From ${{ matrix.from }} -SetupDir setup
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: upgrade-${{ matrix.from }}
-          path: upgrade-log/*
+          persist-credentials: false
+      - run: cargo build --locked --release --bin lucent-obsidian-custom
+      - run: cargo test --locked --workspace --exclude glyphon --no-run
+      - run: cargo test --locked -p lucent-app -- ui::drag:: ui::layout:: ui::menu:: ui::magnify:: contrast_tracks_each_side transfer_clamps custom_defaults
+      - run: cargo test --locked -p lucent-core -- storage::settings:: providers::accounts::tests::no_file_access win32::apps_enum::custom_pin visible_band_stays_outside

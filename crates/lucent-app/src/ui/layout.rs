@@ -95,7 +95,12 @@ pub const DESKTOP_W: f32 = 14.0;
 /// `start_ratio`: the Start button's width in tiles (1..4, `startButtonWidth`); `strip`: the layout entries;
 /// `empty_w`: width of the « No apps » text, used when the app strip has no apps. Strip entries are `--lb-gap` apart;
 /// the app strip ends with its separator (`.lb-apps-sep`, `mx-[calc(var(--lb-gap)+2px)]`).
+#[cfg(test)]
 pub fn dock(size: &Size, start_ratio: f32, start_slot: usize, strip: &[Strip], empty_w: f32, rtl: bool) -> DockLayout {
+    dock_grouped(size,start_ratio,start_slot,strip,empty_w,rtl,0)
+}
+
+pub fn dock_grouped(size: &Size, start_ratio: f32, start_slot: usize, strip: &[Strip], empty_w: f32, rtl: bool, pinned: usize) -> DockLayout {
     let start_w = start_tile(size) * start_ratio.clamp(1.0, lucent_core::storage::settings::MAX_START_WIDTH as f32);
     // The Start button goes before strip entry `start_slot` (past the end: last, before Show desktop).
     let slot = start_slot.min(strip.len());
@@ -117,7 +122,7 @@ pub fn dock(size: &Size, start_ratio: f32, start_slot: usize, strip: &[Strip], e
                     children.push(Child { node: Node::Empty, w: empty_w + 16.0, before: lead, after: 0.0 });
                 }
                 for i in 0..apps {
-                    let before = if i == 0 && apps > 0 { lead } else { 0.0 };
+                    let before = if i == 0 { lead } else if i == pinned { 12.0 } else { 0.0 };
                     children.push(Child { node: Node::App(i), w: slot_width(size), before, after: if i + 1 < apps { SLOT_GAP } else { 0.0 } });
                 }
                 children.push(Child { node: Node::Separator, w: 1.0, before: size.gap + 2.0, after: size.gap + 2.0 });

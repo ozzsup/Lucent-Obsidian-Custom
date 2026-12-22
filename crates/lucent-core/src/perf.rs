@@ -14,7 +14,7 @@ pub fn enabled() -> bool {
 fn file() -> Option<&'static std::fs::File> {
     static F: OnceLock<Option<std::fs::File>> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = std::path::PathBuf::from(std::env::var_os("APPDATA")?).join("lucent-obsidian");
+        let dir = std::path::PathBuf::from(std::env::var_os("APPDATA")?).join(crate::storage::db::PROFILE_FOLDER);
         let _ = std::fs::create_dir_all(&dir);
         std::fs::OpenOptions::new().create(true).append(true).open(dir.join("perf.log")).ok()
     })

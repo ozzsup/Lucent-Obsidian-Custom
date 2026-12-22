@@ -693,7 +693,7 @@ export const de: Dictionary = {
   "sysmenu.bulge": "Blaseneffekt",
   "sysmenu.bulgeHint": "Die Leiste wölbt sich unter dem Mauszeiger",
   "sysmenu.captureVisible": "In Aufnahmen sichtbar",
-  "sysmenu.captureVisibleHint": "Das Dock erscheint in Screenshots und Streams; das Glas nutzt ein Standbild des Desktops",
+  "sysmenu.captureVisibleHint": "Das Dock bleibt in Screenshots und Streams sichtbar. Die Glasfarben passen sich dem Hintergrund an.",
   "winx.apps": "Installierte Apps",
   "winx.power-options": "Energieoptionen",
   "winx.eventvwr": "Ereignisanzeige",

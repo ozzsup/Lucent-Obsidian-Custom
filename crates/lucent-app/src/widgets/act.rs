@@ -141,6 +141,7 @@ pub enum Act {
     TodoClearDone(String),
     NoteSave(String, String),
     /// A quick folder, an https link or an allowed Windows URI (`apps_enum::open_target`).
+    EmptyRecycleBin,
     OpenTarget(String),
     /// Move `n` desktops (wheel over the tile).
     DesktopStep(i32),
@@ -182,6 +183,7 @@ pub enum Act {
     /// Every indexed app, A to Z (`apps:all`, the Start menu list).
     AllApps,
     /// Pin (target, name) an app on the dock. main.rs runs it: the app list refreshes after.
+    PickPin,
     Pin(String, String),
     /// Pin (target, name) / unpin on the Start menu's « Pinned » grid only (any app, file or folder). main.rs runs these.
     PinStart(String, String),
@@ -227,10 +229,6 @@ pub enum Act {
     RefreshAll,
     /// Settings › About: read the update manifest (answered as `update`).
     UpdateCheck,
-    /// Download and verify the release the last check found (progress and result as `update`).
-    UpdateDownload,
-    /// Download, then install at once (the Start menu's « Update now »).
-    UpdateNow,
     /// Settings › About: Windows' Save dialog over Settings (its HWND), then the sanitized diagnostics written there.
     DiagExport(isize, &'static str),
 }
@@ -735,6 +733,15 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         Act::TodoDone(list, id, done) => todos(host, &list, host.db().set_todo_done(id, done).map_err(|e| e.to_string())),
         Act::TodoDelete(list, id) => todos(host, &list, host.db().delete_todo(id).map_err(|e| e.to_string())),
         Act::TodoClearDone(list) => todos(host, &list, host.db().clear_done_todos(&list).map_err(|e| e.to_string())),
+        Act::EmptyRecycleBin => slow("recycle", || {
+            // Flags must remain zero. Explorer owns confirmation, progress and cancellation.
+            let result = unsafe { windows::Win32::UI::Shell::SHEmptyRecycleBinW(None, windows::core::PCWSTR::null(), 0) };
+            if let Err(e) = result {
+                if !matches!(e.code().0 as u32, 0x800704C7 | 0x80004004) {
+                    report("recycle", Err(e.to_string()));
+                }
+            }
+        }),
         Act::OpenTarget(t) => slow("open", move || report("open", apps_enum::open_target(&t))),
         Act::DesktopStep(d) => {
             let host = host.clone();
@@ -799,7 +806,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             let (host, rt) = (host.clone(), rt.clone());
             slow("chat-ais", move || {
                 use lucent_core::{providers::chat, providers::local_ai, storage::secrets};
-                let mut ids: Vec<String> = chat::CHAT_AIS.iter().filter(|p| chat::available(p, |n| secrets::get(host.db(), n))).map(|p| p.to_string()).collect();
+                let mut ids: Vec<String> = chat::CHAT_AIS.iter().filter(|p| !chat::keys(p).is_empty() || host.settings().providers.use_local_cli_credentials).filter(|p| chat::available(p, |n| secrets::get(host.db(), n))).map(|p| p.to_string()).collect();
                 ids.extend(rt.block_on(local_ai::chat_ids()));
                 chat::rank(&mut ids);
                 host.emit("chat:ais", serde_json::json!(ids));
@@ -874,7 +881,12 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             slow("chat", move || {
                 use lucent_core::providers::chat;
                 let turns: Vec<chat::Turn> = turns.into_iter().map(|(who, text)| chat::Turn { who, text }).collect();
-                let answer = match chat::reply(&who, &turns) {
+                let reply = if host.settings().providers.use_local_cli_credentials {
+                    chat::reply(&who, &turns)
+                } else {
+                    Err("Local CLI access is off".into())
+                };
+                let answer = match reply {
                     Ok(text) => serde_json::json!({ "id": id, "who": who, "text": text }),
                     Err(error) => serde_json::json!({ "id": id, "who": who, "error": error }),
                 };
@@ -960,7 +972,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             slow("mode", move || crate::modes::run_startup(&host))
         }
         Act::Profile(_) => {}
-        Act::Pin(..) | Act::PinStart(..) | Act::UnpinStart(_) | Act::StartPinColor(..) | Act::LucentSettings | Act::Toast(_) => {}
+        Act::PickPin | Act::Pin(..) | Act::PinStart(..) | Act::UnpinStart(_) | Act::StartPinColor(..) | Act::LucentSettings | Act::Toast(_) => {}
         Act::Secret(name, v) => {
             report("secret", secrets::set(host.db(), name, &v));
             emit("secrets", value(&secrets::names(host.db())));
@@ -1078,12 +1090,6 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         Act::RefreshAll => refresh_all(host, rt),
         Act::UpdateCheck => {
             rt.spawn(crate::update::check(host.clone()));
-        }
-        Act::UpdateNow => {
-            rt.spawn(crate::update::update_now(host.clone()));
-        }
-        Act::UpdateDownload => {
-            rt.spawn(crate::update::download(host.clone()));
         }
         Act::DiagExport(owner, lang) => {
             let host = host.clone();

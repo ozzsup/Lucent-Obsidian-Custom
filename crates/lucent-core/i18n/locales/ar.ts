@@ -693,7 +693,7 @@ export const ar: Dictionary = {
   "sysmenu.bulge": "تأثير الفقاعة",
   "sysmenu.bulgeHint": "ينتفخ الشريط تحت المؤشر",
   "sysmenu.captureVisible": "مرئي في لقطات الشاشة",
-  "sysmenu.captureVisibleHint": "يظهر الشريط في لقطات الشاشة والبث؛ ويستخدم الزجاج صورة ثابتة لسطح المكتب",
+  "sysmenu.captureVisibleHint": "يظهر الشريط في لقطات الشاشة والبث، وتتحدث ألوان الزجاج مع تغيّر الخلفية",
   "winx.apps": "التطبيقات المثبتة",
   "winx.power-options": "خيارات الطاقة",
   "winx.eventvwr": "عارض الأحداث",

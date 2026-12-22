@@ -160,6 +160,7 @@ pub enum Command {
     Jump(String, jump_list::Item),
     /// Middle click on an app: end its processes (Task Manager's Â« End task Â»).
     Kill(Vec<i64>),
+    MoveWindow(i64),
     Pin { target: String, name: String, icon_key: String },
     Unpin(String),
     /// The new `appOrder`.
@@ -561,6 +562,8 @@ pub struct Dock {
     pending_acts: Vec<Act>,
     /// Eased adaptive foreground ink over bright live glass (0 = white, 1 = dark `#111113`).
     pub glass_ink: f32,
+    pub local_ink: [f32;64],
+    use_local_ink: bool,
 }
 
 fn approach(v: &mut f32, target: f32, k: f32, eps: f32) -> bool {
@@ -643,6 +646,11 @@ pub fn in_capsule(r: [f32; 4], radius: f32, p: (f32, f32)) -> bool {
 enum PreviewPress {
     Window(usize, bool),
     Control(PreviewAction),
+    Move(i64),
+}
+
+fn transfer_rect(c: [f32; 4], rtl: bool) -> [f32; 4] {
+    [c[0] + (c[2] + 4.0) * if rtl { 1.0 } else { -1.0 }, c[1], c[2], c[3]]
 }
 
 impl Dock {
@@ -737,6 +745,8 @@ impl Dock {
             sbar: None,
             screen: (1.0, 1.0),
             glass_ink: 0.0,
+            local_ink: [0.0;64],
+            use_local_ink: false,
         };
         dock.widgets.side = side;
         dock
@@ -1583,7 +1593,7 @@ impl Dock {
     /// The bar's layout. Wider than the screen: the app strip keeps its icon size and scrolls (`scroll[0]`) inside
     /// the room left, then the widest contiguous widget run scrolls (`scroll[1]`) without crossing over apps.
     fn fit_layout(&mut self, start_w: f32, strip: &[layout::Strip], empty_w: f32) -> layout::DockLayout {
-        let mut l = layout::dock(&self.size, start_w, self.settings.start_slot as usize, strip, empty_w, self.rtl());
+        let mut l = layout::dock_grouped(&self.size, start_w, self.settings.start_slot as usize, strip, empty_w, self.rtl(), self.apps.iter().take_while(|a| drag::is_persistent(a)).count());
         self.views = [None, None];
         self.widget_scroll_ids.clear();
         let mut excess = l.width - (self.window.0 - 16.0);
@@ -1726,7 +1736,8 @@ impl Dock {
         // over bright live glass the bar foreground eases to dark ink while menus/flyouts keep the base theme.
         // The real theme is restored at the end of the frame (and for flyouts/menus inside `frame_inner`).
         let music = self.music_theme();
-        let inked = music.is_none() && self.theme.body == Body::Live && !self.settings.clear_mode && self.glass_ink > 0.001;
+        self.use_local_ink = music.is_none() && self.theme.body == Body::Live && !self.settings.clear_mode && theme::hex(&self.settings.bar_text).is_none();
+        let inked = !self.use_local_ink && music.is_none() && self.theme.body == Body::Live && !self.settings.clear_mode && self.glass_ink > 0.001;
         let base_theme = music.unwrap_or_else(|| self.theme.clone());
         let mut bar = if inked { theme::adapt_glass_ink(&base_theme, self.glass_ink) } else { base_theme.clone() };
         // The user's own text colour, on the bar only: the flyouts have a background of their own.
@@ -1884,7 +1895,7 @@ impl Dock {
             });
             if let (Some(si), Some(ai)) = (search_pos, apps_pos) {
                 if si < ai && ai + 1 < strip.len() {
-                    let probe = layout::dock(&self.size, start_w, self.settings.start_slot as usize, &strip, empty_w, self.rtl());
+                    let probe = layout::dock_grouped(&self.size, start_w, self.settings.start_slot as usize, &strip, empty_w, self.rtl(), self.apps.iter().take_while(|a| drag::is_persistent(a)).count());
                     if let Some(sep) = probe.items.iter().find(|p| matches!(p.node, Node::Separator)) {
                         let left_w = sep.x;
                         let right_w = probe.width - (sep.x + sep.w);
@@ -2200,6 +2211,7 @@ impl Dock {
         });
         let mut wf = widgets::Frame { painter: &mut p, lyric: None, acts: Vec::new(), moving: false, wake: None };
         // Flyouts paint over opaque dark `menu` surfaces, so the bar's own ink stays on the bar only.
+        self.widgets.local_ink = tiles.iter().map(|(i,r)| (*i,self.ink_at(*r))).collect();
         self.widgets.paint(&mut wf, &parts, base_theme, m, &tiles, self.window, dt);
         let lyric = wf.lyric;
         let (mut acts, wmoving, wwake) = (wf.acts, wf.moving, wf.wake);
@@ -2292,9 +2304,19 @@ impl Dock {
         self.press.as_ref().is_some_and(|pr| pr.button == Button::Left && pr.key.as_ref() == Some(key)) && self.drag.is_none() && self.key_at(self.cursor).as_ref() == Some(key)
     }
 
+    fn ink_at(&self, rect: [f32;4]) -> f32 {
+        if !self.use_local_ink { return 0.0; }
+        let Some(r) = self.to_window(rect) else {return self.glass_ink;};
+        let p = self.screen_pill();
+        let j = usize::from(self.side());
+        let center = ((r[j] + r[j+2]*0.5-p[j]) * 64.0/p[j+2].max(1.0)).clamp(0.0,63.0) as usize;
+        self.local_ink[center]
+    }
+
     fn paint_start(&self, p: &mut Painter, hovered: Option<&Key>) {
         let Some(node) = self.layout.get(Node::Start) else { return };
-        let t = &self.theme;
+        let local = theme::adapt_glass_ink(&self.theme, self.ink_at(self.rect_of(&Key::Start, node.w)));
+        let t = &local;
         let a = self.alpha.get(&Key::Start).copied().unwrap_or(1.0);
         let mut r = self.rect_of(&Key::Start, node.w);
         let k = if self.pressed(&Key::Start) { 0.94 } else { 1.0 };
@@ -2388,6 +2410,12 @@ impl Dock {
             let a = self.alpha.get(&key).copied().unwrap_or(1.0);
             let mut r = self.rect_of(&key, w);
             r[0] += mo.shift;
+            let dark = self.ink_at(r) > 0.5;
+            if i > 0 && !drag::is_persistent(app) && drag::is_persistent(&self.apps[i-1]) {
+                let x = if self.rtl() { r[0]+r[2]+6.0 } else { r[0]-6.0 };
+                let color = if dark { [0.0,0.0,0.0,0.38] } else { [1.0,1.0,1.0,0.42] };
+                p.quad(Quad::new(x,pill_cy-r[3]*0.26,1.0,r[3]*0.52,color).opacity(a));
+            }
             let press = if self.pressed(&key) { 0.92 } else { 1.0 };
             let mut quads = Vec::new();
             if hovered == Some(&key) || dragged == Some(i) {
@@ -2397,6 +2425,8 @@ impl Dock {
             // `lift` is negative away from the screen edge; a jump adds to it.
             let lift = mo.lift - attention_lifts.get(&app.id).copied().unwrap_or(0.0);
             let (icx, icy) = (r[0] + r[2] / 2.0, if self.top() { pill_cy - lift } else { pill_cy + lift });
+            let marker_y = r[1]+r[3]-5.0;
+            let icy = if app.windows.is_empty() { icy } else { icy.min(marker_y - 3.0 - size/2.0) };
             let all_min = !app.windows.is_empty() && app.windows.iter().all(|w| w.is_minimized);
             let glyph_alpha = if self.attention_apps.contains(&app.id) { a * attention_opacity } else { a };
             let icon = Quad::new(icx - size / 2.0, icy - size / 2.0, size, size, [0.0; 4]).opacity(glyph_alpha * if all_min && self.settings.dim_minimized { self.settings.minimized_opacity as f32 } else { 1.0 });
@@ -2408,8 +2438,8 @@ impl Dock {
             // Running / focused indicator under the icon, with a soft accent glow on the focused app.
             let dw = self.dots.get(&app.id).copied().unwrap_or(0.0);
             if dw > 0.3 {
-                let color = if app.is_active { t.accent } else { t.muted };
-                let (dx, dy) = (icx - dw / 2.0, r[1] + r[3] - 5.0);
+                let color = if app.is_active { t.accent } else if dark { [0.08,0.08,0.1,0.8] } else { t.muted };
+                let (dx, dy) = (icx - dw / 2.0, marker_y);
                 if app.is_active {
                     quads.push(Quad::new(dx, dy, dw, 3.0, with_alpha(t.accent, 0.45)).radius(1.5).soft(3.0).opacity(a));
                 }
@@ -2566,6 +2596,10 @@ impl Dock {
             }
             if hovered {
                 let c = it.close;
+                let b = transfer_rect(c, rtl);
+                let fill = if preview::inside(b, self.cursor) { t.track } else { t.card_hover };
+                p.quad(Quad::new(b[0], b[1], b[2], b[3], fill).radius(b[2]/2.0).opacity(a));
+                p.text(m, "↗", 13.0, 600, false, b[0]+(b[2]-12.0)/2.0, b[1]+b[3]/2.0, false, color);
                 let on = self.preview_press == Some(PreviewPress::Window(i, true)) || preview::inside(c, self.cursor);
                 p.quad(Quad::new(c[0], c[1], c[2], c[3], if on { t.track } else { t.card_hover }).radius(c[2] / 2.0).opacity(a));
                 let style = TextStyle { size: 13.0 * p.s, weight: 600, icons: false };
@@ -2907,6 +2941,7 @@ impl Dock {
         if let Some(pv) = self.preview.as_ref().filter(|pv| preview::inside(pv.rect, p)) {
             // On the card: an item (or its close button); the card's own padding takes the press and does nothing.
             self.preview_press = pv.control_at(p, self.rtl()).map(PreviewPress::Control)
+                .or_else(|| pv.items.iter().find(|it| preview::inside(transfer_rect(it.close, self.rtl()), p)).map(|it| PreviewPress::Move(it.hwnd)))
                 .or_else(|| pv.item_at(p).map(|(i, close)| PreviewPress::Window(i, close)));
             return;
         }
@@ -3130,6 +3165,12 @@ impl Dock {
             }
         }
         if let Some(press) = self.preview_press.take() {
+            if let PreviewPress::Move(hwnd) = press {
+                let item = self.preview.as_ref()?.items.iter().find(|it| it.hwnd == hwnd)?;
+                if button != Button::Left || !preview::inside(transfer_rect(item.close, self.rtl()), p) { return None; }
+                self.close_preview();
+                return Some(Command::MoveWindow(hwnd));
+            }
             let PreviewPress::Window(i, close) = press else {
                 let PreviewPress::Control(action) = press else { return None };
                 let pv = self.preview.as_ref()?;
@@ -3419,6 +3460,7 @@ impl Dock {
             (Some(app), _) => {
                 let in_start = app.launch_path.as_ref().map(|p| self.start_pins.iter().any(|s| s == p));
                 let mut e = menu::app_entries_with(self.lang, app.windows.len(), app.launch_path.is_some(), Self::shell_target(app).is_some_and(|t| widgets::has_location(&t)), app.pinned_path.is_some(), in_start);
+                for entry in &mut e { entry.enabled &= Self::permitted(app, entry.action); }
                 let at = e.iter().position(|x| x.action == menu::Action::Uninstall).unwrap_or(e.len());
                 let custom = self.settings.app_icons.contains_key(&app.id);
                 let mut icons = vec![menu::Entry { action: menu::Action::AppIcon, label: lucent_core::i18n::bi(self.lang, "Changer l'icône…", "Change icon…").into(), icon: '\u{EB9F}', enabled: true, separator_before: true }];
@@ -3468,7 +3510,8 @@ impl Dock {
         let has_target = app.launch_path.is_some() || app.exe_path.is_some();
         // The rows that work on a file need one: a web app's Start entry is `shell:AppsFolder\<AUMID>`.
         let on_disk = Self::shell_target(app).is_some_and(|t| widgets::has_location(&t));
-        let entries = menu::shell_entries(self.lang, app.windows.len(), has_target, on_disk, app.pinned_path.is_some());
+        let mut entries = menu::shell_entries(self.lang, app.windows.len(), has_target, on_disk, app.pinned_path.is_some());
+        for entry in &mut entries { entry.enabled &= Self::permitted(app, entry.action); }
         let style = TextStyle { size: MENU_FONT * s, weight: 400, icons: false };
         // The header may be wider than any row: the panel sizes itself to the wider of the two.
         let head_w = m.measure(&title.label, TextStyle { size: MENU_FONT * s + 4.0, weight: 600, icons: false })[0] / s + menu::LABEL_X;
@@ -3516,6 +3559,14 @@ impl Dock {
     }
 
     /// What the shell rows of the extended menu work on: the pin, the exe, or a web app's Start entry.
+    // A replacement in a versioned install is only a convenience for normal
+    // launches. Never elevate, uninstall or propagate it as an explicit pin.
+    fn permitted(app: &AppEntry, action: Action) -> bool {
+        !matches!(action, Action::RunAsAdmin | Action::Uninstall | Action::UninstallConfirm |
+            Action::PinStart | Action::PinBoth | Action::Pin)
+            || app.pinned_path.as_ref().is_none_or(|pin| app.launch_path.as_ref() == Some(pin))
+    }
+
     fn shell_target(app: &AppEntry) -> Option<String> {
         app.launch_path.clone().or_else(|| app.exe_path.clone())
     }
@@ -3676,6 +3727,8 @@ impl Dock {
             Target::App(id) => Some(self.apps.iter().find(|a| &a.id == id)?),
             _ => None,
         };
+        // Re-check at dispatch. The application list can refresh while a menu is open.
+        if app.is_some_and(|a| !Self::permitted(a,action)) { return None; }
         match (action, app) {
             (Action::StartPicture, _) => return Some(Command::PickStartPicture),
             (Action::StartPictureReset, _) => return Some(Command::ResetStartPicture),
@@ -3693,6 +3746,7 @@ impl Dock {
             (Action::Open, Some(a)) => a.launch_path.clone().map(Command::Launch),
             (Action::NewWindow, Some(a)) => a.launch_path.clone().map(Command::NewWindow),
             (Action::RunAsAdmin, Some(a)) => a.launch_path.clone().map(Command::RunAsAdmin),
+            (Action::MoveWindow, Some(a)) => a.windows.first().map(|w| Command::MoveWindow(w.hwnd)),
             (Action::Close, Some(a)) => Some(Command::Close(a.windows.iter().map(|w| w.hwnd).collect())),
             (Action::Jump(i), Some(a)) => Self::shell_target(a).zip(self.jump.get(i).cloned()).map(|(target, item)| Command::Jump(target, item)),
             (Action::EndTask, Some(a)) => (!a.windows.is_empty()).then(|| Command::Kill(a.windows.iter().map(|w| w.hwnd).collect())),
@@ -4200,6 +4254,33 @@ mod tests {
     }
 
     #[test]
+    fn replacement_executable_only_allows_normal_launch_and_unpin() {
+        let mut d = dock(Lang::En);
+        let pin = r"C:\Apps\Example\app-1.0.0\Example.exe".to_string();
+        let other = r"C:\Apps\Example\app-1.1.0\Example.exe".to_string();
+        let target = || Target::App("b".into());
+        let item = d.apps.iter_mut().find(|a| a.id == "b").unwrap();
+        item.pinned_path = Some(pin.clone());
+        item.launch_path = Some(other.clone());
+        for shift in [false,true] {
+            d.set_shift(shift);
+            let p = centre(&d,"b");
+            click(&mut d,Button::Right,p);
+            let entries = &d.menu.as_ref().unwrap().entries;
+            assert!(entries.iter().any(|e| e.action == Action::RunAsAdmin && !e.enabled));
+            assert!(!entries.iter().any(|e| e.action == Action::Uninstall && e.enabled));
+            d.menu = None;
+        }
+        for action in [Action::RunAsAdmin,Action::UninstallConfirm,Action::PinStart,Action::PinBoth] {
+            assert_eq!(d.act(target(),action),None);
+        }
+        assert_eq!(d.act(target(),Action::Open),Some(Command::Launch(other)));
+        assert_eq!(d.act(target(),Action::Unpin),Some(Command::Unpin(pin.clone())));
+        d.apps.iter_mut().find(|a| a.id == "b").unwrap().launch_path = Some(pin.clone());
+        assert_eq!(d.act(target(),Action::RunAsAdmin),Some(Command::RunAsAdmin(pin)));
+    }
+
+    #[test]
     fn shift_right_click_opens_the_shells_menu_in_the_bars_style() {
         let mut d = dock(Lang::En);
         d.set_shift(true);
@@ -4500,7 +4581,7 @@ mod tests {
             d.set_window(1920.0, d.window_height());
             let menu = d.menu.as_ref().unwrap();
             assert!(menu.rect[1] >= 0.0 && menu.rect[1] + menu.rect[3] <= d.screen.1);
-            let row = menu.rows[2];
+            let row = menu.rows[menu.entries.iter().position(|e| e.action == Action::Close).unwrap()];
             assert_eq!(click(&mut d, Button::Left, (row[0] + 10.0, row[1] + 10.0)), Some(Command::Close(vec![8, 9])));
         }
     }
@@ -4622,7 +4703,7 @@ mod tests {
         d.frame(0.016, &mut Fixed, 1.0);
         d.set_window(1920.0, d.window_height());
         let menu = d.menu.clone().expect("open");
-        assert_eq!(menu.entries.iter().map(|e| e.action).collect::<Vec<_>>(), [Action::NewWindow, Action::RunAsAdmin, Action::Close, Action::EndTask, Action::Unpin, Action::UnpinStart, Action::AppIcon, Action::Uninstall]);
+        assert_eq!(menu.entries.iter().map(|e| e.action).collect::<Vec<_>>(), [Action::NewWindow, Action::RunAsAdmin, Action::MoveWindow, Action::Close, Action::EndTask, Action::Unpin, Action::UnpinStart, Action::AppIcon, Action::Uninstall]);
         let row = menu.rows[menu.entries.iter().position(|e| e.action == Action::Close).expect("a close row")];
         assert_eq!(click(&mut d, Button::Left, (row[0] + 10.0, row[1] + 10.0)), Some(Command::Close(vec![8, 9])));
         assert!(d.menu.is_none());

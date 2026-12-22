@@ -11,6 +11,7 @@ pub enum Action {
     NewWindow,
     /// « Exécuter en tant qu'administrateur » (Windows asks through its UAC prompt).
     RunAsAdmin,
+    MoveWindow,
     Close,
     /// « Fin de tâche »: ends the app's processes, like Task Manager (the middle click does the same).
     EndTask,
@@ -186,7 +187,8 @@ impl Action {
             Action::Open => "external-link",
             Action::NewWindow => "app-window",
             Action::RunAsAdmin => "shield",
-            Action::Close => "x",
+            Action::MoveWindow => "arrow-right",
+        Action::Close => "x",
             Action::EndTask => "circle-x",
             Action::Pin | Action::PinStart | Action::PinBoth => "pin",
             Action::Unpin | Action::UnpinStart => "pin-off",
@@ -244,6 +246,8 @@ pub fn app_entries_with(lang: Lang, windows: usize, can_launch: bool, on_disk: b
         e.push(entry(Action::Reveal, i18n::ui(lang, "apps.openLocation"), '\u{E838}', true, false));
     }
     if windows > 0 {
+        let move_label = i18n::bi(lang, "Déplacer vers l’écran suivant", "Move to next display");
+        e.push(entry(Action::MoveWindow, move_label, '\u{E7F4}', true, false));
         let label = i18n::dock(lang, if windows == 1 { Dock::CloseWindow } else { Dock::CloseWindows });
         e.push(entry(Action::Close, label, '\u{E711}', true, false));
         e.push(entry(Action::EndTask, i18n::ui(lang, "menu.endTask"), '\u{E74D}', true, false));
@@ -458,8 +462,8 @@ mod tests {
     fn app_menus_follow_the_app_state() {
         let actions = |e: Vec<Entry>| e.iter().map(|e| e.action).collect::<Vec<_>>();
         assert_eq!(actions(app_entries(Lang::En, 0, true, false)), [Action::Open, Action::RunAsAdmin, Action::Pin, Action::Uninstall]);
-        assert_eq!(actions(app_entries(Lang::En, 2, true, true)), [Action::NewWindow, Action::RunAsAdmin, Action::Close, Action::EndTask, Action::Unpin, Action::Uninstall]);
-        assert_eq!(app_entries(Lang::En, 2, true, true)[2].label, "Close all windows");
+        assert_eq!(actions(app_entries(Lang::En, 2, true, true)), [Action::NewWindow, Action::RunAsAdmin, Action::MoveWindow, Action::Close, Action::EndTask, Action::Unpin, Action::Uninstall]);
+        assert_eq!(app_entries(Lang::En, 2, true, true)[3].label, "Close all windows");
         assert_eq!(app_entries(Lang::Fr, 0, true, false)[0].label, "Ouvrir");
         // An app that is a file on disk also shows its folder.
         assert_eq!(actions(app_entries_with(Lang::En, 1, true, true, true, None))[..3], [Action::NewWindow, Action::RunAsAdmin, Action::Reveal]);

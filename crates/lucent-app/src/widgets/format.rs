@@ -360,6 +360,7 @@ fn format_time(lang: Lang, time_format: &str, t: &(impl Timelike + Datelike), sh
 }
 
 /// `formatTimeSeconds`: "16:05:09" (24 h in every language, as the WebView).
+#[cfg(test)]
 pub fn time_seconds(lang: Lang, t: &(impl Timelike + Datelike)) -> String {
     let st = system_time(t, t);
     let loc = HSTRING::from(locale(lang));

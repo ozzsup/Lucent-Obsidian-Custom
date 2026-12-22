@@ -706,7 +706,7 @@ export const nl: Dictionary = {
   "sysmenu.bulge": "Bolling-effect",
   "sysmenu.bulgeHint": "De balk zwelt op onder de cursor",
   "sysmenu.captureVisible": "Zichtbaar in opnames",
-  "sysmenu.captureVisibleHint": "Toont het dock in schermafbeeldingen en streams; het glas gebruikt een stilstaande momentopname van het bureaublad",
+  "sysmenu.captureVisibleHint": "Het dock blijft zichtbaar in schermafbeeldingen en streams. De glaskleuren volgen de achtergrond.",
   "winx.apps": "Geïnstalleerde apps",
   "winx.power-options": "Energiebeheer",
   "winx.eventvwr": "Logboeken",

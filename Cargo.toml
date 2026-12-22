@@ -7,7 +7,7 @@ version = "3.0.26"
 edition = "2024"
 license = "MIT"
 authors = ["Ayoub-Yone"]
-repository = "https://github.com/Ayoub-Yone/Lucent-Obsidian"
+repository = "https://github.com/ozzsup/Lucent-Obsidian-Custom"
 
 [workspace.dependencies]
 # One feature list for the whole backend, identical to src-tauri/Cargo.toml (same windows-rs build for both apps).

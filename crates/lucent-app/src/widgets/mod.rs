@@ -165,13 +165,17 @@ struct StoredItem {
 /// `DEFAULT_LAYOUT` of WidgetRegistry.ts.
 const DEFAULT_LAYOUT: &[(&str, &str, &str)] = &[
     ("apps-default", "apps", "auto"),
-    ("search-default", "search", "2x1"),
+    ("pin-add-default", "pin-add", "1x1"),
+    ("recycle-default", "recycle-bin", "1x1"),
     ("media-default", "media", "2x1"),
     ("claude-default", "claude", "2x1"),
-    ("calendar-default", "calendar", "2x1"),
     ("cpu-default", "cpu", "1x1"),
     ("weather-default", "weather", "2x1"),
     ("volume-default", "volume", "1x1"),
+    ("wifi-default", "wifi", "1x1"),
+    ("lighting-default", "pc-lighting", "1x1"),
+    ("network-default", "network", "1x1"),
+    ("keyboard-default", "keyboard", "1x1"),
     ("hidden-tray-default", "hidden-tray", "auto"),
     ("clock-default", "clock", "1x1"),
 ];
@@ -209,7 +213,7 @@ pub const KNOWN: &[(&str, &str)] = &[
     ("github", "3x1"), ("leetcode", "2x1"), ("api-counter", "1x1"), ("quick-toggles", "2x1"), ("cpu", "1x1"), ("ram", "1x1"),
     ("mic", "2x1"), ("top-cpu", "2x1"), ("top-ram", "2x1"), ("gpu", "1x1"), ("cpu-temp", "1x1"), ("network", "2x1"),
     ("battery", "1x1"), ("device-battery", "2x1"), ("storage", "1x1"), ("hidden-tray", "auto"), ("usb", "auto"), ("brightness", "1x1"), ("volume", "1x1"),
-    ("keyboard", "1x1"), ("clock", "1x1"), ("search", "2x1"), ("world-clocks", "3x1"), ("weather", "2x1"), ("prayer", "2x1"),
+    ("pin-add", "1x1"), ("pc-lighting", "1x1"), ("recycle-bin", "1x1"), ("keyboard", "1x1"), ("clock", "1x1"), ("search", "2x1"), ("world-clocks", "3x1"), ("weather", "2x1"), ("prayer", "2x1"),
     ("recent", "2x1"), ("sun", "2x1"), ("folders", "2x1"), ("stopwatch", "1x1"), ("desktops", "2x1"), ("shelf", "1x1"), ("folder", "auto"), ("games", "2x1"), ("launcher", "1x1"), ("notifications", "1x1"), ("links", "1x1"), ("wifi", "1x1"), ("desk-widgets", "1x1"),
 ];
 
@@ -465,6 +469,7 @@ pub struct TileClip {
 pub struct Widgets {
     /// Tiles belonging to the scrolling widget strip are cut to this (screen CSS px), faded over these widths at its two ends.
     pub tile_clip: Option<TileClip>,
+    pub local_ink: std::collections::HashMap<usize, f32>,
     pub items: Vec<Item>,
     inst: Vec<Box<dyn DockWidget>>,
     pub widths: Vec<f32>,
@@ -494,7 +499,7 @@ impl Widgets {
         let (mut items, mut inst): (Vec<Item>, Vec<Box<dyn DockWidget>>) = items.into_iter().filter(|i| i.widget != "apps").filter_map(|i| make(&i.widget).map(|w| (i, w))).unzip();
         items.push(Item { instance: MENU.into(), widget: MENU.into(), span: Span::Auto });
         inst.push(start::make());
-        Widgets { tile_clip: None, widths: vec![0.0; items.len()], tiles: vec![[0.0; 4]; items.len()], items, inst, data: Data::default(), input: Input::default(), flyout: None, want_icons: Vec::new(), want_pictures: Vec::new(), side: false, glass: ui::CardGlass::default(), card: None, pending: Vec::new() }
+        Widgets { local_ink: Default::default(), tile_clip: None, widths: vec![0.0; items.len()], tiles: vec![[0.0; 4]; items.len()], items, inst, data: Data::default(), input: Input::default(), flyout: None, want_icons: Vec::new(), want_pictures: Vec::new(), side: false, glass: ui::CardGlass::default(), card: None, pending: Vec::new() }
     }
 
     /// A new layout from the picker: instances that stay are kept (a running Pomodoro keeps running), the others
@@ -696,7 +701,13 @@ impl Widgets {
             let clipped = self.tile_clip.as_ref().filter(|c| c.widgets.contains(&i));
             let old_clip = clipped.map(|c| out.painter.push_clip(c.rect));
             let from = (out.painter.quads.len(), out.painter.texts.len());
-            let c = cx.cx(&self.data, &self.items[i].instance);
+            let mut c = cx.cx(&self.data, &self.items[i].instance);
+            let ink = self.local_ink.get(&i).copied().unwrap_or_default();
+            let local;
+            if ink > 0.001 {
+                local = crate::ui::theme::adapt_glass_ink(cx.theme, ink);
+                c.theme = &local;
+            }
             let mut ui = Ui::new(out.painter, m, &mut self.input, &mut out.acts, &c, 1.0);
             if let Some(tc) = clipped {
                 // Scrolled-out tiles must not receive clicks, hovers, or wheel events outside their clip window.
@@ -947,13 +958,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn custom_defaults_include_separate_status_controls() {
+        let settings = lucent_core::storage::settings::Settings::default();
+        let items = layout(None,&settings.disabled_modules);
+        let ids: Vec<_> = items.iter().map(|it| it.widget.as_str()).collect();
+        for name in ["apps", "pin-add", "recycle-bin","pc-lighting","wifi","network","keyboard","clock"] {
+            assert_eq!(ids.iter().filter(|id| **id == name).count(), 1, "{name}");
+        }
+        assert!(!ids.contains(&"quick-toggles"));
+        assert!(settings.icon_magnify_in_place);
+    }
+
+    #[test]
     fn every_known_widget_has_a_native_implementation() {
         // "apps" is the dock's own icon strip (dock.rs), not a widget instance; "battery" has no implementation on
         // a desktop, which has no battery to report.
         let missing: Vec<&str> = KNOWN.iter().map(|&(id, _)| id).filter(|&id| id != "apps" && make(id).is_none()).collect();
         let allowed: Vec<&str> = if lucent_core::win32::power::has_battery() { Vec::new() } else { vec!["battery"] };
         assert_eq!(missing, allowed, "no native widget for {missing:?}");
-        assert_eq!(KNOWN.len(), 65, "the WebView registry has 55 widgets, plus the native folder, device batteries, Gaming Hub, Games, Notifications, Lucent links, Wi-Fi, Desktop, Antigravity and AI Chat widgets");
+        assert_eq!(KNOWN.len(), 68, "65 upstream widgets plus pinning, lighting and recycle bin");
     }
 
     #[test]

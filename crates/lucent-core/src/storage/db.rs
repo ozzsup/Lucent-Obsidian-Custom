@@ -1,4 +1,4 @@
-//! Local-first SQLite store at `%APPDATA%\lucent\lucent.db`.
+//! Local-first SQLite store at `%APPDATA%\lucent-obsidian-custom\lucent.db`.
 
 use std::path::PathBuf;
 
@@ -38,85 +38,28 @@ pub struct ScreenTimeDay {
     pub top_apps: Vec<ScreenTimeApp>,
 }
 
-/// `%APPDATA%` folder name; lucent-obsidian sets its own (`set_data_folder`) so it never shares Lucent's settings.
-/// The taskbar state, appbars and exit.log keep their shared `lucent` paths: both apps must agree on the original taskbar.
-static FOLDER: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-
-/// Call first thing in `main`, before anything reads `data_dir`. On the first run the folder starts as a copy of
-/// `%APPDATA%\lucent-optimized` (its former name), else `%APPDATA%\lucent` (settings, layout, pins, media), so the separate profile begins where Lucent was.
-pub fn set_data_folder(name: &'static str) {
-    if FOLDER.set(name).is_err() {
-        return;
-    }
-    let base = appdata();
-    let to = base.join(name);
-    if to.exists() {
-        return;
-    }
-    if let Some(from) = first_profile(&base) {
-        let _ = copy_dir(&from, &to);
-    }
-}
-
-/// The profile a new data folder starts from: the app's former name, else Lucent's.
-fn first_profile(base: &std::path::Path) -> Option<PathBuf> {
-    ["lucent-optimized", "lucent"].into_iter().map(|n| base.join(n)).find(|p| p.is_dir())
-}
-
-fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if matches!(name.to_str(), Some("taskbar_state.json" | "exit.log" | "appbars.json")) {
-            continue;
-        }
-        if entry.file_type()?.is_dir() {
-            let _ = copy_dir(&entry.path(), &to.join(&name));
-        } else {
-            // One file held by another program (antivirus, an icon being read) must not cost the settings after it.
-            let _ = std::fs::copy(entry.path(), to.join(&name));
-        }
-    }
-    Ok(())
-}
+/// Independent on first run. Never clone a profile or its credentials.
+pub const PROFILE_FOLDER: &str = "lucent-obsidian-custom";
 
 fn appdata() -> PathBuf {
     std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
 }
 
 pub fn data_dir() -> PathBuf {
-    appdata().join(FOLDER.get().copied().unwrap_or("lucent"))
+    appdata().join(PROFILE_FOLDER)
 }
 
 /// Former names, newest first: (`%APPDATA%` folder = db file stem, WebView2 identifier).
+#[cfg(test)]
 const LEGACY: [(&str, &str); 2] = [("wingloss", "com.wingloss.app"), ("winglass", "com.winglass.app")];
 
 /// The newest former name that left a data folder in `appdata`: WinGloss, then WinGlass.
+#[cfg(test)]
 fn legacy_source(appdata: &std::path::Path) -> Option<(&'static str, &'static str)> {
     LEGACY.into_iter().find(|(name, _)| appdata.join(name).is_dir())
 }
 
-/// WinGloss / WinGlass -> Lucent, on the first Lucent start: copies `%APPDATA%\wingloss` (else `%APPDATA%\winglass`:
-/// the db with settings, dock layout and pinned apps, image-frame and Start-button media, recipes, icon cache, taskbar
-/// state) to `%APPDATA%\lucent`, and that same generation's WebView2 localStorage (widget state) to the new identifier's
-/// profile. Runs before anything creates either target; never overwrites them. The old folders stay as a backup.
-pub fn migrate_legacy_data() {
-    let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) else { return };
-    let Some((name, identifier)) = legacy_source(&appdata) else { return };
-    if let Err(err) = migrate_dir(&appdata.join(name), &data_dir()) {
-        eprintln!("[lucent] could not copy the {name} data: {err}");
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        let storage: PathBuf = ["EBWebView", "Default", "Local Storage"].iter().collect();
-        if let Err(err) = migrate_dir(&local.join(identifier).join(&storage), &local.join("com.ayoubyone.lucent").join(&storage)) {
-            eprintln!("[lucent] could not copy the {name} localStorage: {err}");
-        }
-    }
-}
-
-/// Copies `old` to `new` when `new` does not exist yet, renaming `wingloss.db` / `winglass.db` (and their WAL) to
-/// `lucent.db`. The copy lands in a sibling folder first, so an interrupted run is redone rather than leaving half the data.
+#[cfg(test)]
 fn migrate_dir(old: &std::path::Path, new: &std::path::Path) -> std::io::Result<bool> {
     if new.exists() || !old.is_dir() {
         return Ok(false);
@@ -146,6 +89,7 @@ fn migrate_dir(old: &std::path::Path, new: &std::path::Path) -> std::io::Result<
     Ok(true)
 }
 
+#[cfg(test)]
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
@@ -538,14 +482,8 @@ mod tests {
     }
 
     #[test]
-    fn a_renamed_app_keeps_its_profile() {
-        let base = std::env::temp_dir().join(format!("lucent-rename-{}", std::process::id()));
-        assert_eq!(super::first_profile(&base), None);
-        std::fs::create_dir_all(base.join("lucent")).unwrap();
-        assert_eq!(super::first_profile(&base), Some(base.join("lucent")));
-        std::fs::create_dir_all(base.join("lucent-optimized")).unwrap();
-        assert_eq!(super::first_profile(&base), Some(base.join("lucent-optimized")));
-        std::fs::remove_dir_all(&base).unwrap();
+    fn custom_profile_is_not_a_legacy_profile() {
+        assert!(super::data_dir().ends_with("lucent-obsidian-custom"));
     }
 
     #[test]

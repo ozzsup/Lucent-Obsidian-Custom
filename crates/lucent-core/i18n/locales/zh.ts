@@ -693,7 +693,7 @@ export const zh: Dictionary = {
   "sysmenu.bulge": "气泡效果",
   "sysmenu.bulgeHint": "光标下方的栏会鼓起",
   "sysmenu.captureVisible": "在截图中可见",
-  "sysmenu.captureVisibleHint": "程序坞会出现在截图和直播中；玻璃使用桌面的静态图像",
+  "sysmenu.captureVisibleHint": "程序坞在截图和直播中保持可见，玻璃颜色会随背景变化。",
   "winx.apps": "已安装的应用",
   "winx.power-options": "电源选项",
   "winx.eventvwr": "事件查看器",

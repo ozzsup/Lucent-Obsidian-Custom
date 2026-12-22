@@ -50,13 +50,13 @@ const FLASH: Duration = Duration::from_millis(1400);
 const DEBOUNCE: Duration = Duration::from_millis(300);
 
 pub const SUPPORT_URL: &str = "https://ko-fi.com/ayoubyone";
-pub const ISSUES_URL: &str = "https://github.com/Ayoub-Yone/Lucent-Obsidian/issues/new";
+pub const ISSUES_URL: &str = "https://github.com/ozzsup/Lucent-Obsidian-Custom/issues/new";
 pub const DISCORD_URL: &str = "https://discord.gg/y2U57CQ5CC";
-pub const GITHUB_URL: &str = "https://github.com/Ayoub-Yone/Lucent-Obsidian";
+pub const GITHUB_URL: &str = "https://github.com/ozzsup/Lucent-Obsidian-Custom";
 /// Discord's own app icon (its installer's app.ico), an icon key like the tab icons.
 pub const DISCORD_ICON: &str = "settings:discord";
-const CREDITS_URL: &str = "https://github.com/Ayoub-Yone/Lucent-Obsidian/blob/main/CREDITS.md";
-const THANKS_URL: &str = "https://github.com/Ayoub-Yone/Lucent-Obsidian#thanks";
+const CREDITS_URL: &str = "https://github.com/ozzsup/Lucent-Obsidian-Custom/blob/main/CREDITS.md";
+const THANKS_URL: &str = "https://github.com/ozzsup/Lucent-Obsidian-Custom#thanks";
 /// GitHub users who reported bugs (the README's « Thanks » list).
 const BUG_REPORTERS: &[&str] = &["antocaffa", "Danat3", "danielc1304", "DejaVuDarren", "dxrksin", "F1nty-tech", "gethetheh", "IMMENSE-BUILDER", "Itsdawid14", "knmaomao", "Mete682", "mitoisgrowing", "ppholl", "SifouByte", "tideter", "TotallyNotSeif", "worldwide22", "xoteqh", "zoyadzaka"];
 
@@ -1560,7 +1560,7 @@ fn build() -> Table {
     for (name, fields, note) in AI_ACCOUNTS {
         b.sec(Raw(name), note);
         if let Some(button) = sign_in_button(name) {
-            b.row(Label::None, None, Ctl::Actions(button));
+            b.row(Label::None, None, Ctl::Actions(button)).show = |s| s.providers.use_local_cli_credentials;
         }
         for (secret, label) in fields {
             b.row(K(label), None, Ctl::Secret(secret));
@@ -1700,7 +1700,7 @@ fn build() -> Table {
     b.row(K("settings.supportLabel"), Some("settings.supportHint"), Ctl::Actions(&[(Raw("Ko-fi"), Cmd::Url(SUPPORT_URL))]));
     // The server holds every wallpaper seen in the Lucent video.
     b.row(Label::Discord, None, Ctl::Actions(&[(Raw("discord.gg/y2U57CQ5CC"), Cmd::Url(DISCORD_URL))]));
-    b.row(Raw("GitHub"), None, Ctl::Actions(&[(Raw("github.com/Ayoub-Yone/Lucent-Obsidian"), Cmd::Url(GITHUB_URL))]));
+    b.row(Raw("GitHub"), None, Ctl::Actions(&[(Raw("github.com/ozzsup/Lucent-Obsidian-Custom"), Cmd::Url(GITHUB_URL))]));
     b.row(K("settings.thanks"), None, Ctl::Info(|_| BUG_REPORTERS.join(" · "), Some((K("report.open"), Cmd::Url(THANKS_URL)))));
     b.row(Native(Text::Credits), None, Ctl::Info(|_| "Orchard Core · BSD 3-Clause".into(), Some((K("report.open"), Cmd::Url(CREDITS_URL)))));
     b.t
@@ -1782,7 +1782,6 @@ pub enum Do {
     /// Portable JSON layout/settings import dialog request (owner HWND).
     ImportLayout(isize),
     /// « Install and restart »: the verified installer.
-    Install(std::path::PathBuf),
     /// Open (and keep open) the real Hidden Icons flyout on the dock while adjusting its icon size.
     PreviewTray,
 }
@@ -3280,14 +3279,12 @@ impl State {
         };
         // The one action of this state, at the reading end of the first line.
         let action = match state {
-            "available" | "failed" => Some(native(lang, Text::UpdateDownload).to_string()),
-            "verified" => Some(native(lang, Text::UpdateInstall).to_string()),
             "checking" | "downloading" => None,
             _ => Some(tr(lang, "update.check").to_string()),
         };
         let aw = action.as_deref().map_or(0.0, |a| pill_w(ui, a, false) + 12.0);
         let tw = r[2] - aw;
-        let title = format!("Lucent Obsidian {}", crate::update::VERSION);
+        let title = format!("Lucent Custom {}", crate::update::VERSION);
         ui.label(&title, 13.0, 600, ui.at(r, 0.0, tw), tw, r[1] + 12.0, Align::Start, t.text);
         // Found by the background check: a green dot and « update available » after the version.
         if matches!(state, "available" | "downloading" | "verified" | "failed") {
@@ -3299,11 +3296,7 @@ impl State {
         ui.label(&status, 11.5, 400, ui.at(r, 0.0, tw), tw, r[1] + 32.0, Align::Start, if bad { theme::rgba(0xFF, 0x6B, 0x6B, 1.0) } else { t.muted });
         if let Some(a) = action {
             if pills(ui, [r[0], r[1], r[2], PILL_H], &[(a, None, state == "verified" || state == "available")], true).is_some() {
-                match state {
-                    "available" | "failed" => p.acts.push(Act::UpdateDownload),
-                    "verified" => p.cmds.push(Do::Install(std::path::PathBuf::from(text(v, "path")))),
-                    _ => p.acts.push(Act::UpdateCheck),
-                }
+                p.acts.push(Act::UpdateCheck);
             }
         }
         let mut y = r[1] + 46.0;

@@ -693,7 +693,7 @@ export const ko: Dictionary = {
   "sysmenu.bulge": "버블 효과",
   "sysmenu.bulgeHint": "커서 아래에서 바가 부풀어 오릅니다",
   "sysmenu.captureVisible": "캡처에 표시",
-  "sysmenu.captureVisibleHint": "스크린샷과 방송에 독이 보입니다. 유리는 바탕 화면의 정지 이미지를 사용합니다",
+  "sysmenu.captureVisibleHint": "스크린샷과 방송에 독을 표시합니다. 유리 색상은 배경에 맞춰 바뀝니다.",
   "winx.apps": "설치된 앱",
   "winx.power-options": "전원 옵션",
   "winx.eventvwr": "이벤트 뷰어",

@@ -96,6 +96,9 @@ pub const CATALOG: &[Def] = &[
     Def { id: "usb", name: "USB Eject", desc: "Removable and external drives with one-click safe removal", category: "System", sizes: &["auto"], keywords: "usb eject éjecter clé drive safely remove retirer" },
     Def { id: "brightness", name: "Brightness", desc: "Screen brightness: laptop panel and DDC/CI monitors", category: "System", sizes: &["1x1", "2x1"], keywords: "luminosité écran display monitor ddc backlight" },
     Def { id: "volume", name: "Volume", desc: "System volume, mute and output device", category: "System", sizes: &["1x1", "2x1"], keywords: "sound audio speaker mute son haut-parleur sourdine" },
+    Def { id: "pin-add", name: "Pin an app", desc: "Choose an application or shortcut", category: "System", sizes: &["1x1"], keywords: "add pin shortcut" },
+    Def { id: "pc-lighting", name: "PC lighting", desc: "Switch between day and night with NightLighting", category: "System", sizes: &["1x1"], keywords: "night day rgb" },
+    Def { id: "recycle-bin", name: "Recycle Bin", desc: "Open or empty the Windows Recycle Bin", category: "System", sizes: &["1x1"], keywords: "trash restore files" },
     Def { id: "keyboard", name: "Keyboard Layout", desc: "Active input language (ENG / FRA)", category: "System", sizes: &["1x1"], keywords: "language input ime" },
     Def { id: "clock", name: "Clock", desc: "Local time and date", category: "Utilities", sizes: &["1x1", "2x1"], keywords: "time date" },
     Def { id: "search", name: "Search", desc: "Search and launch installed apps, or open a URL", category: "Utilities", sizes: &["1x1", "2x1", "3x1"], keywords: "launcher start find" },
@@ -643,7 +646,7 @@ mod tests {
 
     #[test]
     fn the_catalog_matches_the_dock() {
-        assert_eq!(CATALOG.len(), 65);
+        assert_eq!(CATALOG.len(), 68);
         for d in CATALOG {
             assert!(CATEGORIES.contains(&d.category));
             assert!(crate::widgets::KNOWN.iter().any(|(id, _)| *id == d.id), "{} unknown to the dock", d.id);
@@ -676,7 +679,7 @@ mod tests {
         assert!(search("MÉTÉO", None, Lang::Fr, &none).iter().any(|d| d.id == "weather"));
         assert!(search("usage opus", None, Lang::En, &none).iter().all(|d| d.id == "claude"));
         assert!(search("", Some("AI"), Lang::En, &none).iter().all(|d| d.category == "AI"));
-        assert_eq!(search("", None, Lang::En, &none).len(), 65);
+        assert_eq!(search("", None, Lang::En, &none).len(), 68);
         assert!(!search("", None, Lang::En, &["weather".to_string()]).iter().any(|d| d.id == "weather"));
         // smartFilter: typos and synonyms, best first.
         assert_eq!(search("wether", None, Lang::En, &none).first().map(|d| d.id), Some("weather"));

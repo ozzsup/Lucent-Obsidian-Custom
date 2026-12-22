@@ -693,7 +693,7 @@ export const tr: Dictionary = {
   "sysmenu.bulge": "Kabarcık efekti",
   "sysmenu.bulgeHint": "Çubuk imlecin altında kabarır",
   "sysmenu.captureVisible": "Ekran görüntülerinde görünür",
-  "sysmenu.captureVisibleHint": "Dock ekran görüntülerinde ve yayınlarda görünür; cam masaüstünün sabit bir görüntüsünü kullanır",
+  "sysmenu.captureVisibleHint": "Dock ekran görüntülerinde ve yayınlarda görünür. Camın renkleri arka plana uyum sağlar.",
   "winx.apps": "Yüklü uygulamalar",
   "winx.power-options": "Güç Seçenekleri",
   "winx.eventvwr": "Olay Görüntüleyicisi",

@@ -237,7 +237,7 @@ pub fn monitors() -> Vec<Value> {
 
 /// Last lines of `%APPDATA%\lucent\exit.log` (quits, panics, DXGI failures, watchdog notes).
 pub fn exit_log_tail(lines: usize) -> Vec<String> {
-    let Some(path) = std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("lucent").join("exit.log")) else { return Vec::new() };
+    let Some(path) = std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join(crate::storage::db::PROFILE_FOLDER).join("exit.log")) else { return Vec::new() };
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let all: Vec<&str> = text.lines().collect();
     all[all.len().saturating_sub(lines)..].iter().map(|l| l.to_string()).collect()

@@ -18,6 +18,6 @@ fn main() {
     embed_resource::compile(&out, embed_resource::NONE).manifest_required().expect("Windows resources (rc.exe from the Windows SDK)");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         // Export `RTSSHooksCompatibility` (u32 = 0) in the PE export table so RTSS skips hooking the dock.
-        println!("cargo:rustc-link-arg-bin=lucent-obsidian=/EXPORT:RTSSHooksCompatibility,DATA");
+        println!("cargo:rustc-link-arg-bin=lucent-obsidian-custom=/EXPORT:RTSSHooksCompatibility,DATA");
     }
 }
