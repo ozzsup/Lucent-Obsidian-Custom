@@ -528,7 +528,17 @@ impl Panel {
         if let (true, Some(p)) = (live, &self.ambient) {
             crate::dock::music_veil(&mut frost, p);
         }
-        if !live {
+        // Long-lived windows move across other apps. Let the compositor carry
+        // a little of the current desktop through the shell instead of keeping
+        // stale desktop pixels. Leave explicit theme bodies and cover art alone.
+        let diffuse = !live && self.live.is_none() && self.body.is_none()
+            && self.ambient.is_none() && t.body == crate::ui::theme::Body::Live;
+        if diffuse {
+            frost.pure = 0.08;
+            frost.clarity = 0.0;
+            frost.tint_rgb = [0.105, 0.118, 0.154];
+            frost.tint = 0.12;
+        } else if !live {
             frost.pure = 1.0;
         }
         Look {
@@ -545,7 +555,7 @@ impl Panel {
             ambient_mix: 0.0,
             // Live glass takes the cover's colours, like the dock's « Ambiance Musique ».
             tint_fill: if live { self.ambient.as_ref().map_or(0.0, crate::dock::music_tint) } else { 0.0 },
-            opacity: self.opacity,
+            opacity: self.opacity * if diffuse { 0.93 } else { 1.0 },
             hollow: false,
             blob: [0.0; 4],
             blob_ext: 0.0,
