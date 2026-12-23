@@ -158,7 +158,7 @@ pub enum Command {
     Tool(usize),
     /// A row of an app's jump list: what its icon launches, and the row.
     Jump(String, jump_list::Item),
-    /// Middle click on an app: end its processes (Task Manager's Â« End task Â»).
+    /// Explicit End Task menu action: end the application processes (Task Manager's Â« End task Â»).
     Kill(Vec<i64>),
     MoveWindow(i64),
     Pin { target: String, name: String, icon_key: String },
@@ -2300,6 +2300,14 @@ impl Dock {
         Frame { cards, pill: self.screen_pill(), hover: if self.side() { Hover::default() } else { self.hover() }, quads, texts, over, moving, wake: if moving { None } else { wake }, acts, focus, load_icons, load_pictures }
     }
 
+    /// Opaque previews and nested menus can cover the capture strip too.
+    pub fn backdrop_covers(&self) -> impl Iterator<Item = [f32; 4]> + '_ {
+        self.widgets.card.map(|(r, _)| r).into_iter()
+            .chain(self.menu.as_ref().map(|menu| menu.rect))
+            .chain(self.preview.as_ref().map(|pv| pv.rect))
+            .filter_map(|r| self.to_window(r))
+    }
+
     fn pressed(&self, key: &Key) -> bool {
         self.press.as_ref().is_some_and(|pr| pr.button == Button::Left && pr.key.as_ref() == Some(key)) && self.drag.is_none() && self.key_at(self.cursor).as_ref() == Some(key)
     }
@@ -2439,7 +2447,13 @@ impl Dock {
             let dw = self.dots.get(&app.id).copied().unwrap_or(0.0);
             if dw > 0.3 {
                 let color = if app.is_active { t.accent } else if dark { [0.08,0.08,0.1,0.8] } else { t.muted };
-                let (dx, dy) = (icx - dw / 2.0, marker_y);
+                // One satellite dot marks a group without covering the icon
+                // or changing its hit box, even on the compact second bar.
+                let group = app.windows.len() > 1;
+                let (dx, dy) = (icx - dw / 2.0 - if group { 2.5 } else { 0.0 }, marker_y);
+                if group {
+                    quads.push(Quad::new(dx + dw + 2.0, dy, 3.0, 3.0, color).radius(1.5).opacity(a));
+                }
                 if app.is_active {
                     quads.push(Quad::new(dx, dy, dw, 3.0, with_alpha(t.accent, 0.45)).radius(1.5).soft(3.0).opacity(a));
                 }
@@ -2905,9 +2919,10 @@ impl Dock {
     pub fn pointer_down(&mut self, button: Button, p: (f32, f32), app_click: Option<ModifiedAppClick>) {
         let screen = p;
         let p = self.unfold(p);
-        let app_click = app_click.filter(|_| {
+        let app_click = app_click.filter(|click| {
             button == Button::Left && matches!(self.key_at(p), Some(Key::App(id))
-                if self.apps.iter().any(|a| a.id == id && a.launch_path.is_some()))
+                if self.apps.iter().any(|a| a.id == id && (a.launch_path.is_some() ||
+                    (click.modifiers == (true, false) && a.windows.len() > 1))))
         });
         if app_click.is_none() {
             self.last_modified_click = None;
@@ -3267,8 +3282,13 @@ impl Dock {
             Button::Left => None,
             Button::Middle => match press.key? {
                 Key::App(id) if self.key_at(p) == Some(Key::App(id.clone())) => {
+                    // Match the explicit New Window action, including browser profiles.
+                    // End Task remains available only through the menu.
+                    self.close_preview();
+                    self.hover_app = None;
                     let a = self.apps.iter().find(|a| a.id == id)?;
-                    (!a.windows.is_empty()).then(|| Command::Kill(a.windows.iter().map(|w| w.hwnd).collect()))
+                    let target = a.launch_path.clone()?;
+                    Some(if a.windows.is_empty() { Command::Launch(target) } else { Command::NewWindow(target) })
                 }
                 // Middle click on a widget: it melts out of the bar, like « Retirer ».
                 Key::Widget(k) if self.key_at(p) == Some(Key::Widget(k)) && !self.settings.lock_widgets => self.remove_widget(k),
@@ -3390,6 +3410,21 @@ impl Dock {
     fn modified_app_click(&mut self, id: String, click: ModifiedAppClick, at: (f32, f32)) -> Option<Command> {
         self.close_preview();
         self.hover_app = None;
+        // Ctrl-click cycles by stable window handle. The enumeration is in
+        // foreground order, so selecting its second item would ping-pong.
+        if click.modifiers == (true, false) {
+            let a = self.apps.iter().find(|a| a.id == id)?;
+            if a.windows.len() > 1 {
+                self.last_modified_click = None;
+                let active = a.windows.iter().find(|w| w.is_active);
+                let next = match active {
+                    Some(w) => a.windows.iter().filter(|v| v.hwnd > w.hwnd).min_by_key(|v| v.hwnd)
+                        .or_else(|| a.windows.iter().min_by_key(|v| v.hwnd)),
+                    None => a.windows.iter().find(|w| !w.is_minimized).or_else(|| a.windows.first()),
+                }?;
+                return Some(Command::Focus(next.hwnd));
+            }
+        }
         let now = Instant::now();
         if self.last_modified_click.take().is_some_and(|last| {
             last.id == id && last.modifiers == click.modifiers && now.duration_since(last.time) <= click.double_click_time
@@ -4133,6 +4168,37 @@ mod tests {
         assert!((0.39 * beat_gain(0.39) - 0.8).abs() < 1e-3 && beat_gain(0.95) == 1.0 && beat_gain(0.0) == 5.0);
         // Tallest crest, the droplet on it (its 13.71 - 5.21 px peak) and the soft shadow: nothing cut at the window top.
         assert!(WAVE_MAX + 8.5 + 8.0 <= PAD + COMPACT_ROOM);
+    }
+
+    #[test]
+    fn middle_click_only_requests_launch_or_new_window() {
+        let mut d = dock(Lang::En);
+        let idle = centre(&d, "a");
+        let grouped = centre(&d, "c");
+        assert_eq!(click(&mut d, Button::Middle, idle), Some(Command::Launch("a.lnk".into())));
+        assert_eq!(click(&mut d, Button::Middle, grouped), Some(Command::NewWindow("c.lnk".into())));
+        d.pointer_down(Button::Middle, grouped, None);
+        assert!(d.pointer_up(Button::Middle, idle, &mut Fixed, 1.0).is_none());
+        d.apps.iter_mut().find(|a| a.id == "c").unwrap().launch_path = None;
+        assert!(click(&mut d, Button::Middle, grouped).is_none());
+    }
+
+    #[test]
+    fn ctrl_click_reaches_every_group_member_even_after_foreground_reordering() {
+        let mut d = dock(Lang::En);
+        let p = centre(&d, "c");
+        let ctrl = ModifiedAppClick { modifiers: (true, false), double_click_time: Duration::from_secs(2), double_click_radius: [2.0; 2] };
+        for (active, expected) in [(0, 9), (9, 15), (15, 8), (8, 9)] {
+            let a = d.apps.iter_mut().find(|a| a.id == "c").unwrap();
+            *a = app("c", &[(8, active == 8, active != 8), (9, active == 9, false), (15, active == 15, false)]);
+            if active != 0 {
+                a.launch_path = None;
+                a.windows.sort_by_key(|w| !w.is_active);
+            }
+            d.pointer_down(Button::Left, p, Some(ctrl));
+            assert!(d.pressed_window().is_none());
+            assert_eq!(d.pointer_up(Button::Left, p, &mut Fixed, 1.0), Some(Command::Focus(expected)));
+        }
     }
 
     #[test]

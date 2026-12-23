@@ -51,7 +51,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice,
     ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTPUT_DESC,
     IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
@@ -577,10 +577,10 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
         }
         if let Some(texture) = &frame.texture {
             let watch = cap.dock_read.map_or(local, |read| union(&read, &local));
-                        let watch = if VISIBLE.load(Ordering::SeqCst) {
-                            projected_band(cap.desktop,local,inner_rect(&local,&pill)).unwrap_or(watch)
-                        } else { watch };
-            if force || frame.changed(&watch) || (frame.presented() && cap.read_at.elapsed() >= STALE_READ) {
+            let watch = if !overlay && projects_backdrop() {
+                projected_band(cap.desktop,local,inner_rect(&local,&pill)).unwrap_or(watch)
+            } else { watch };
+            if force || frame.changed(&cap.screen.orientation.texture_rect(cap.desktop,watch)) || (frame.presented() && cap.read_at.elapsed() >= STALE_READ) {
                 if let Ok(seq) = cap.read_region(texture, &local, inner_rect(&local, &pill), 0, &slot.frame, !overlay) {
                     cap.dock_read = Some(local);
                     cap.read_at = Instant::now();
@@ -785,6 +785,11 @@ fn inner_rect(captured: &RECT, pill: &RECT) -> [u32; 4] {
     [x as u32, y as u32, w as u32, h as u32]
 }
 
+/// Visible glass samples a narrow strip clear of the bar itself.
+pub fn projects_backdrop() -> bool {
+    VISIBLE.load(Ordering::SeqCst)
+}
+
 /// The live backdrop needs WDA_EXCLUDEFROMCAPTURE (Windows 10 2004+).
 pub fn live_supported() -> bool {
     crate::win32::os::version().capture_exclusion()
@@ -824,6 +829,7 @@ pub fn set_enabled(dock_hwnd: Option<isize>, enabled: bool) {
 /// One monitor's duplication. Windows refuses a second one of the same output in one process (E_INVALIDARG), so the bar,
 /// the notch and every floating card on a monitor share it: each used to open its own, and all but the first stayed solid.
 struct Screen {
+    orientation: Orientation,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     output: IDXGIOutput1,
@@ -1012,7 +1018,131 @@ fn changed_rects(duplication: &IDXGIOutputDuplication, size: usize, metadata: &m
     Some(out)
 }
 
+/// DXGI duplicates a rotated output as an unrotated texture. All callers use
+/// output-local display coordinates, including the dirty region and the cursor.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Orientation {
+    Normal,
+    Right,
+    Half,
+    Left,
+}
+
+impl Orientation {
+    fn from_output(desc: &DXGI_OUTPUT_DESC) -> Self {
+        match desc.Rotation {
+            DXGI_MODE_ROTATION_ROTATE90 => Self::Right,
+            DXGI_MODE_ROTATION_ROTATE180 => Self::Half,
+            DXGI_MODE_ROTATION_ROTATE270 => Self::Left,
+            _ => Self::Normal,
+        }
+    }
+
+    fn texture_rect(self, bounds: RECT, r: RECT) -> RECT {
+        let w = bounds.right - bounds.left;
+        let h = bounds.bottom - bounds.top;
+        match self {
+            Self::Normal => r,
+            Self::Right => RECT {
+                left: r.top,
+                top: w - r.right,
+                right: r.bottom,
+                bottom: w - r.left,
+            },
+            Self::Half => RECT {
+                left: w - r.right,
+                top: h - r.bottom,
+                right: w - r.left,
+                bottom: h - r.top,
+            },
+            Self::Left => RECT {
+                left: h - r.bottom,
+                top: r.left,
+                right: h - r.top,
+                bottom: r.right,
+            },
+        }
+    }
+
+    /// Convert just the staging crop, never the entire output. Keep the driver's
+    /// padded stride in the fast path. Scratch storage is reused across frames.
+    fn upright<'a>(self, src: &'a [u8], pitch: usize, w: usize, h: usize, buf: &'a mut Vec<u8>) -> (&'a [u8], usize) {
+        if self == Self::Normal {
+            return (src, pitch);
+        }
+        buf.resize(w * h * 4, 0);
+        for (y, row) in buf.chunks_exact_mut(w * 4).enumerate() {
+            for (x, px) in row.chunks_exact_mut(4).enumerate() {
+                let (u, v) = match self {
+                    Self::Right => (y, w - 1 - x),
+                    Self::Half => (w - 1 - x, h - 1 - y),
+                    Self::Left => (h - 1 - y, x),
+                    Self::Normal => unreachable!(),
+                };
+                let k = v * pitch + u * 4;
+                px.copy_from_slice(&src[k..k + 4]);
+            }
+        }
+        (buf, w * 4)
+    }
+}
+
+#[test]
+fn rotated_strip_and_panel_are_upright_with_padded_rows() {
+    let output = RECT {
+        left: 2560,
+        top: -219,
+        right: 3640,
+        bottom: 1701,
+    };
+    let band = RECT {
+        left: 5,
+        top: 1790,
+        right: 1080,
+        bottom: 1810,
+    };
+    assert_eq!(
+        Orientation::Right.texture_rect(output, band),
+        RECT {
+            left: 1790,
+            top: 0,
+            right: 1810,
+            bottom: 1075
+        }
+    );
+    assert_eq!(
+        Orientation::Left.texture_rect(output, band),
+        RECT {
+            left: 110,
+            top: 5,
+            right: 130,
+            bottom: 1080
+        }
+    );
+    for (orientation, rows) in [
+        (Orientation::Normal, vec![vec![1, 2, 3], vec![4, 5, 6]]),
+        (Orientation::Right, vec![vec![3, 6], vec![2, 5], vec![1, 4]]),
+        (Orientation::Half, vec![vec![6, 5, 4], vec![3, 2, 1]]),
+        (Orientation::Left, vec![vec![4, 1], vec![5, 2], vec![6, 3]]),
+    ] {
+        let mut bytes = vec![];
+        for row in rows {
+            let at = bytes.len();
+            for c in row {
+                bytes.extend_from_slice(&[c, c, c, 255]);
+            }
+            bytes.resize(at + 20, 253);
+        }
+        let mut scratch = vec![];
+        let (out, stride) = orientation.upright(&bytes, 20, 3, 2, &mut scratch);
+        for i in 0..6 {
+            assert_eq!(out[i / 3 * stride + i % 3 * 4], (i + 1) as u8);
+        }
+    }
+}
+
 struct Capture {
+    upright: Vec<u8>,
     screen: Arc<Screen>,
     /// The last frame of `screen` this capture read.
     seen: u64,
@@ -1099,7 +1229,7 @@ impl Capture {
         let desktop = desc.DesktopCoordinates;
         let mut screens = SCREENS.lock();
         screens.retain(|s| s.strong_count() > 0);
-        let shared = screens.iter().filter_map(Weak::upgrade).find(|s| s.desktop == desktop && !s.state.lock().dead);
+        let shared = screens.iter().filter_map(Weak::upgrade).find(|s| s.desktop == desktop && s.orientation == Orientation::from_output(&desc) && !s.state.lock().dead);
         let screen = match shared {
             Some(s) => s,
             None => {
@@ -1112,7 +1242,7 @@ impl Capture {
         screen.users.fetch_add(1, Ordering::SeqCst);
         screen.refresh();
         let seen = screen.state.lock().seq;
-        Ok(Capture { screen, seen, desktop, staging: [None, None], scratch: Vec::new(), dock_read: None, read_at: Instant::now() })
+        Ok(Capture { upright: Vec::new(), screen, seen, desktop, staging: [None, None], scratch: Vec::new(), dock_read: None, read_at: Instant::now() })
     }
 }
 
@@ -1136,9 +1266,6 @@ fn prefer_the_screens_gpu() {
 
 impl Screen {
     fn new(adapter: IDXGIAdapter1, output: IDXGIOutput1, desc: &DXGI_OUTPUT_DESC) -> Result<Screen, String> {
-        if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY && desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED {
-            return Err("rotated displays are not supported by liquid glass".into());
-        }
         unsafe {
             let mut device: Option<ID3D11Device> = None;
             let mut context: Option<ID3D11DeviceContext> = None;
@@ -1163,7 +1290,7 @@ impl Screen {
                 format!("DuplicateOutput: {e} ({})", adapter.GetDesc1().map(|d| from_wide(&d.Description)).unwrap_or_default())
             })?;
             let state = ScreenState { duplication: Some(duplication), fresh: true, dead: false, seq: 0, log: VecDeque::new(), latest: None, metadata: Vec::new() };
-            Ok(Screen { device, context, output, desktop: desc.DesktopCoordinates, users: AtomicUsize::new(0), state: Mutex::new(state) })
+            Ok(Screen { orientation: Orientation::from_output(desc), device, context, output, desktop: desc.DesktopCoordinates, users: AtomicUsize::new(0), state: Mutex::new(state) })
         }
     }
 }
@@ -1176,6 +1303,24 @@ impl Capture {
         let right = screen.right.min(self.desktop.right) - self.desktop.left;
         let bottom = screen.bottom.min(self.desktop.bottom) - self.desktop.top;
         if right - left < 4 || bottom - top < 4 { None } else { Some(RECT { left, top, right, bottom }) }
+    }
+
+    // Never submit an out-of-bounds copy during mode changes / display hotplug.
+    fn crop(&mut self, frame_tex: &ID3D11Texture2D, slot: usize, source: RECT) -> Result<(ID3D11Texture2D, RECT), String> {
+        let r = self.screen.orientation.texture_rect(self.desktop, source);
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { frame_tex.GetDesc(&mut desc); }
+        if r.left < 0 || r.top < 0 || r.right <= r.left || r.bottom <= r.top ||
+           r.right as u32 > desc.Width || r.bottom as u32 > desc.Height {
+            return Err("display changed during capture".into());
+        }
+        let staging = self.staging_for(slot, (r.right-r.left) as u32, (r.bottom-r.top) as u32)?;
+        let region = D3D11_BOX {
+            left: r.left as u32, top: r.top as u32, front: 0,
+            right: r.right as u32, bottom: r.bottom as u32, back: 1,
+        };
+        unsafe { self.screen.context.CopySubresourceRegion(&staging, 0, 0, 0, 0, frame_tex, 0, Some(&region)); }
+        Ok((staging,r))
     }
 
     fn staging_for(&mut self, slot: usize, w: u32, h: u32) -> Result<ID3D11Texture2D, String> {
@@ -1220,25 +1365,23 @@ impl Capture {
         } else { *local };
         let sw = (source.right-source.left) as u32;
         let sh = (source.bottom-source.top) as u32;
-        let staging = self.staging_for(slot, sw, sh)?;
-        let region = D3D11_BOX {
-            left: source.left as u32, top: source.top as u32, front: 0,
-            right: source.right as u32, bottom: source.bottom as u32, back: 1,
-        };
+        let (staging, stored) = self.crop(frame_tex, slot, source)?;
         unsafe {
-            self.screen.context.CopySubresourceRegion(&staging, 0, 0, 0, 0, frame_tex, 0, Some(&region));
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.screen.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map_err(|e| format!("Map: {e}"))?;
             let row_bytes = w as usize * 4;
             let mut frame = target.lock();
-            let src = mapped.pData as *const u8;
-            let row = |y: usize| std::slice::from_raw_parts(src.add(y * mapped.RowPitch as usize), row_bytes);
+            let stride = mapped.RowPitch as usize;
+            let len = (stored.bottom-stored.top-1) as usize * stride + (stored.right-stored.left) as usize * 4;
+            let raw = std::slice::from_raw_parts(mapped.pData as *const u8, len);
+            let (src, pitch) = self.screen.orientation.upright(raw, stride, sw as usize, sh as usize, &mut self.upright);
+            let row = |y: usize| &src[y * pitch..y * pitch + row_bytes];
             let same_size = frame.seq != 0 && frame.origin == [self.desktop.left + local.left, self.desktop.top + local.top] && frame.inner == inner && frame.width == w && frame.height == h && frame.bgra.len() == row_bytes * h as usize;
             if project {
                 let horizontal = inner[2] >= inner[3];
                 let mut sums = vec![[0u32;3]; if horizontal { sw } else { sh } as usize];
                 for y in 0..sh as usize {
-                    let pixels = std::slice::from_raw_parts(src.add(y*mapped.RowPitch as usize), sw as usize*4);
+                    let pixels = &src[y*pitch..y*pitch+sw as usize*4];
                     for (x, px) in pixels.chunks_exact(4).enumerate() {
                         let sum = &mut sums[if horizontal { x } else { y }];
                         for j in 0..3 { sum[j] += px[j] as u32; }
@@ -1292,18 +1435,18 @@ impl Capture {
     fn read_panel(&mut self, frame_tex: &ID3D11Texture2D, local: &RECT, inner: [u32; 4], pointer: Option<(i32, i32)>) -> Result<Option<u64>, String> {
         let w = (local.right - local.left) as u32;
         let h = (local.bottom - local.top) as u32;
-        let staging = self.staging_for(1, w, h)?;
-        let region = D3D11_BOX { left: local.left as u32, top: local.top as u32, front: 0, right: local.right as u32, bottom: local.bottom as u32, back: 1 };
+        let (staging, stored) = self.crop(frame_tex, 1, *local)?;
         let (w2, h2) = (w as usize / PANEL_SCALE, h as usize / PANEL_SCALE);
         if w2 == 0 || h2 == 0 {
             return Ok(None);
         }
         unsafe {
-            self.screen.context.CopySubresourceRegion(&staging, 0, 0, 0, 0, frame_tex, 0, Some(&region));
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.screen.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map_err(|e| format!("Map: {e}"))?;
-            let pitch = mapped.RowPitch as usize;
-            let src = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * (h as usize - 1) + w as usize * 4);
+            let stride = mapped.RowPitch as usize;
+            let len = (stored.bottom-stored.top-1) as usize * stride + (stored.right-stored.left) as usize * 4;
+            let raw = std::slice::from_raw_parts(mapped.pData as *const u8, len);
+            let (src, pitch) = self.screen.orientation.upright(raw, stride, w as usize, h as usize, &mut self.upright);
             downsample_bgra_to_rgba(src, pitch, w2, h2, &mut self.scratch);
             self.screen.context.Unmap(&staging, 0);
         }
@@ -1526,7 +1669,7 @@ pub fn start(sink: Sink) {
                         let watch = if VISIBLE.load(Ordering::SeqCst) {
                             projected_band(cap.desktop,local,inner_rect(&local,&pill)).unwrap_or(watch)
                         } else { watch };
-                    if dock_force || frame.changed(&watch) || (frame.presented() && cap.read_at.elapsed() >= STALE_READ) {
+                    if dock_force || frame.changed(&cap.screen.orientation.texture_rect(cap.desktop,watch)) || (frame.presented() && cap.read_at.elapsed() >= STALE_READ) {
                         match cap.read_region(texture, &local, inner_rect(&local, &pill), 0, &LATEST, true) {
                             Ok(seq) => {
                                 cap.dock_read = Some(local);
@@ -1550,7 +1693,7 @@ pub fn start(sink: Sink) {
                     }
                 }
                 if let (Some(texture), Some((local, rect))) = (frame.texture.as_ref(), panel_region) {
-                    if frame.changed(&local) {
+                    if frame.changed(&cap.screen.orientation.texture_rect(cap.desktop,local)) {
                         PANEL_PENDING.store(true, Ordering::SeqCst);
                     }
                     // Never refresh while the pointer is over Settings (a software cursor would be in the

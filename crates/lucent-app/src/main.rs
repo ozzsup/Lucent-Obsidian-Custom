@@ -691,6 +691,170 @@ fn run(cmd: Command, icon: Option<[i32; 4]>, wake: Sender<()>) {
     });
 }
 
+/// Visible capture can include our own flyouts, context menus and previews.
+/// Keep one clean line of colours per display. Only the covered spans and their
+/// blur radius are held; background changes elsewhere remain live.
+#[derive(Default)]
+struct GlassBackdrop {
+    clean: Vec<[u8; 4]>,
+    current: Vec<[u8; 4]>,
+    start: i32,
+    horizontal: bool,
+    masked: Vec<u8>,
+    open: Vec<RECT>,
+    closing: Vec<(RECT, Instant)>,
+}
+impl GlassBackdrop {
+    fn update(&mut self, open: Vec<RECT>, now: Instant) {
+        if self.open == open {
+            return;
+        }
+        // A second popup may already be visible while DWM is retiring the first.
+        for r in &self.open {
+            if !open.contains(r) && !self.closing.iter().any(|(old, _)| old == r) {
+                self.closing.push((*r, now + Duration::from_millis(150)));
+            }
+        }
+        self.closing.retain(|(r, _)| !open.contains(r));
+        self.open = open;
+    }
+
+    fn expire(&mut self, now: Instant) -> bool {
+        let n = self.closing.len();
+        self.closing.retain(|(_, at)| *at > now);
+        n != self.closing.len()
+    }
+
+    fn pixels<'a>(
+        &'a mut self,
+        src: &'a [u8],
+        origin: [i32; 2],
+        w: usize,
+        h: usize,
+        horizontal: bool,
+    ) -> &'a [u8] {
+        let n = if horizontal { w } else { h };
+        let start = origin[if horizontal { 0 } else { 1 }];
+        if w == 0 || h == 0 || src.len() != w * h * 4 {
+            return src;
+        }
+        self.current.clear();
+        self.current.extend((0..n).map(|i| {
+            let p = if horizontal { i * 4 } else { i * w * 4 };
+            [src[p], src[p + 1], src[p + 2], src[p + 3]]
+        }));
+        let mut protected = false;
+        if self.horizontal == horizontal && !self.clean.is_empty() {
+            for area in self.open.iter().chain(self.closing.iter().map(|(r, _)| r)) {
+                let (lo, hi) = if horizontal {
+                    (area.left, area.right)
+                } else {
+                    (area.top, area.bottom)
+                };
+                let begin = (lo - 56).max(start).max(self.start);
+                let end = (hi + 56)
+                    .min(start + n as i32)
+                    .min(self.start + self.clean.len() as i32);
+                if begin < end {
+                    self.current[(begin - start) as usize..(end - start) as usize].copy_from_slice(
+                        &self.clean[(begin - self.start) as usize..(end - self.start) as usize],
+                    );
+                    protected = true;
+                }
+            }
+        }
+        std::mem::swap(&mut self.clean, &mut self.current);
+        self.start = start;
+        self.horizontal = horizontal;
+        if !protected {
+            return src;
+        }
+        self.masked.resize(src.len(), 0);
+        if horizontal {
+            let (line, rest) = self.masked.split_at_mut(4 * w);
+            for (p, c) in line.chunks_exact_mut(4).zip(&self.clean) {
+                p.copy_from_slice(c);
+            }
+            for row in rest.chunks_exact_mut(4 * w) {
+                row.copy_from_slice(line);
+            }
+        } else {
+            for (row, c) in self.masked.chunks_exact_mut(4 * w).zip(&self.clean) {
+                for p in row.chunks_exact_mut(4) {
+                    p.copy_from_slice(c);
+                }
+            }
+        }
+        &self.masked
+    }
+}
+
+#[test]
+fn popup_protects_only_its_backdrop_and_releases_after_composition() {
+    let now = Instant::now();
+    for horizontal in [false, true] {
+        let mut b = GlassBackdrop::default();
+        let (w, h) = if horizontal { (512, 3) } else { (3, 512) };
+        let old = [180, 90, 30, 255].repeat(w * h);
+        let new = [3, 20, 45, 255].repeat(w * h);
+        let o = [-800, -800];
+        assert_eq!(b.pixels(&old, o, w, h, horizontal), old);
+        b.update(
+            vec![RECT {
+                left: -590,
+                top: -590,
+                right: -510,
+                bottom: -510,
+            }],
+            now,
+        );
+        let masked = b.pixels(&new, o, w, h, horizontal);
+        let at = if horizontal {
+            4 * (2 * w + 250)
+        } else {
+            4 * (w * 250 + 2)
+        };
+        assert_eq!(masked[at], 180);
+        assert_eq!(masked[0], 3);
+        b.update(vec![], now);
+        assert!(!b.expire(now + Duration::from_millis(70)));
+        assert!(b.expire(now + Duration::from_millis(170)));
+        assert_eq!(b.pixels(&new, o, w, h, horizontal), new);
+    }
+}
+
+#[test]
+fn rapid_popup_switch_preserves_both_spans_without_freezing_the_gap() {
+    let now = Instant::now();
+    let mut b = GlassBackdrop::default();
+    let a = RECT {
+        left: 100,
+        right: 140,
+        top: 0,
+        bottom: 100,
+    };
+    let c = RECT {
+        left: 600,
+        right: 650,
+        top: 0,
+        bottom: 100,
+    };
+    let blue = [120, 50, 5, 255].repeat(900);
+    let red = [20, 50, 120, 255].repeat(900);
+    b.pixels(&blue, [0, 0], 900, 1, true);
+    b.update(vec![a], now);
+    b.update(vec![], now);
+    b.update(vec![c], now + Duration::from_millis(20));
+    let line = b.pixels(&red, [-25, 0], 900, 1, true);
+    assert_eq!(
+        [line[145 * 4], line[350 * 4], line[635 * 4]],
+        [120, 20, 120]
+    );
+    assert!(b.expire(now + Duration::from_millis(160)));
+    let line = b.pixels(&red, [-25, 0], 900, 1, true);
+    assert_eq!([line[145 * 4], line[350 * 4], line[635 * 4]], [20, 20, 120]);
+}
+
 /// One dock: its window on one monitor, its renderer, its UI state.
 struct Bar {
     /// `dock` (primary, main capture) or `dock-<n>` (extra capture of that label).
@@ -717,6 +881,7 @@ struct Bar {
     capture_rect: Option<RECT>,
     /// Open flyout / menu: what the capture must cover besides the capsule (screen px; it only grows while one is open),
     /// and the brightness behind it.
+    backdrop: GlassBackdrop,
     card_area: Option<RECT>,
     card_lum: f32,
     lum: f32,
@@ -932,22 +1097,26 @@ impl Bar {
         let pill = Self::rect_of(self.to_screen(self.dock.screen_pill()));
         let card = self.card_area;
         let renderer = &mut self.renderer;
+        let backdrop = &mut self.backdrop;
         let mut card_lum = None;
         let read = |f: &graphics::FrameBuffer| {
-            renderer.upload(f.width, f.height, &f.bgra);
+            let pixels = if dxgi_capture::projects_backdrop() {
+                backdrop.pixels(&f.bgra, f.origin, f.width as usize, f.height as usize, f.inner[2] >= f.inner[3])
+            } else { &f.bgra };
+            renderer.upload(f.width, f.height, pixels);
             let lum = |r: RECT| {
                 let x = (r.left - f.origin[0]).clamp(0, f.width as i32) as u32;
                 let y = (r.top - f.origin[1]).clamp(0, f.height as i32) as u32;
-                pill_luminance(&f.bgra, f.width, [x, y, ((r.right - r.left).max(0) as u32).min(f.width - x), ((r.bottom - r.top).max(0) as u32).min(f.height - y)])
+                pill_luminance(pixels, f.width, [x, y, ((r.right - r.left).max(0) as u32).min(f.width - x), ((r.bottom - r.top).max(0) as u32).min(f.height - y)])
             };
-            card_lum = card.map(|r| lum(r).0);
-            let bands = local_ink(&f.bgra, f.width, f.inner, &self.dock.local_ink);
+            card_lum = card.map(|r| lum(if dxgi_capture::projects_backdrop() { pill } else { r }).0);
+            let bands = local_ink(pixels, f.width, f.inner, &self.dock.local_ink);
             (f.origin, (f.width, f.height), lum(pill), bands)
         };
         let got = if self.label == MAIN { dxgi_capture::with_latest(read) } else { dxgi_capture::with_extra(&self.label, read) };
         if let Some((origin, size, (lum, rel_lum), bands)) = got {
             self.dock.local_ink = bands;
-            // Live glass is excluded from screenshots: this line is the proof a dock gets its capture.
+            // Report the first confirmed capture in development builds.
             if cfg!(debug_assertions) && self.origin.is_none() {
                 eprintln!("lucent-obsidian: {} first frame {}x{}", self.label, size.0, size.1);
             }
@@ -1017,6 +1186,7 @@ impl Bar {
     /// The last captured frame holds everything behind the open card.
     fn card_captured(&self) -> bool {
         let (Some(a), Some(o), true) = (self.card_area, self.origin, self.live()) else { return false };
+        if dxgi_capture::projects_backdrop() { return true; }
         a.left >= o[0] && a.top >= o[1] && a.right <= o[0] + self.frame_size.0 as i32 && a.bottom <= o[1] + self.frame_size.1 as i32
     }
 
@@ -1038,7 +1208,9 @@ impl Bar {
             target.top = target.top.min(r.top);
             target.bottom = target.bottom.max(r.bottom);
         }
-        if let Some(c) = self.card_area {
+        // Projected glass has a constant cross-section. Expanding its source
+        // to the menu bounds jumps to unrelated pixels hundreds of rows away.
+        if let Some(c) = self.card_area.filter(|_| !dxgi_capture::projects_backdrop()) {
             target = RECT { left: target.left.min(c.left), top: target.top.min(c.top), right: target.right.max(c.right), bottom: target.bottom.max(c.bottom) };
         }
         // Before the first layout the bar has no size, or sits off its screen: nothing to capture there yet.
@@ -1071,7 +1243,7 @@ impl Bar {
     /// Draw one frame; true once everything has settled (the genie icon rects may be measured). Widget side
     /// effects of the frame go to `acts`.
     fn draw(&mut self, index: usize, watch: &watch::Watch, acts: &mut Vec<Act>, load_icons: &mut Vec<String>, load_pictures: &mut Vec<(String, String)>) -> bool {
-        if self.frame_held {
+        if self.backdrop.expire(Instant::now()) || self.frame_held {
             self.on_frame();
         }
         if !self.shown || self.frame_size == (0, 0) {
@@ -1125,6 +1297,12 @@ impl Bar {
             let w = self.window_rect;
             Some(RECT { left: a.left.min(r.left).max(w.left), top: a.top.min(r.top).max(w.top), right: a.right.max(r.right).min(w.right), bottom: a.bottom.max(r.bottom).min(w.bottom) })
         });
+        if dxgi_capture::projects_backdrop() {
+            let areas = self.dock.backdrop_covers().map(|r| Self::rect_of(self.to_screen(r))).collect();
+            self.backdrop.update(areas, now);
+        } else if !self.backdrop.clean.is_empty() {
+            self.backdrop = GlassBackdrop::default();
+        }
         self.sync_capture();
         // The cover backdrop drifts: a new band about 20 times a second (a texture change alone presents nothing).
         let drifting = !self.test_pill && !self.live() && self.cover.is_some() && !motion::reduced() && self.dock.has_music_backdrop();
@@ -1237,6 +1415,9 @@ impl Bar {
         }
         self.sync_thumbs();
         self.wake_at = frame.wake.map(|w| now + Duration::from_secs_f32(w));
+        if let Some(&(_, deadline)) = self.backdrop.closing.first() {
+            self.wake_at = Some(self.wake_at.map_or(deadline, |w| w.min(deadline)));
+        }
         if settling {
             let next = now + Duration::from_millis(60);
             self.wake_at = Some(self.wake_at.map_or(next, |w| w.min(next)));
@@ -1945,6 +2126,7 @@ impl App {
             origin: None,
             frame_size: (0, 0),
             capture_rect: None,
+            backdrop: GlassBackdrop::default(),
             card_area: None,
             card_lum: 0.0,
             lum: -1.0,

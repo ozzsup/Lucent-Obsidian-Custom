@@ -13,7 +13,7 @@ pub enum Action {
     RunAsAdmin,
     MoveWindow,
     Close,
-    /// « Fin de tâche »: ends the app's processes, like Task Manager (the middle click does the same).
+    /// « Fin de tâche »: ends the app's processes, like Task Manager.
     EndTask,
     Pin,
     Unpin,
