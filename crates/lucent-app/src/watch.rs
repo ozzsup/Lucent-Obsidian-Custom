@@ -24,6 +24,21 @@ fn buttons_down() -> bool {
     unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 }
 }
 
+/// A game can keep reporting a position while using relative motion to aim.
+/// A missing, hidden or touch-suppressed Windows cursor is never a reveal.
+fn visible_pointer() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, GetCursorInfo};
+    let mut info = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+    unsafe { GetCursorInfo(&mut info) }.is_ok() && info.flags == CURSOR_SHOWING && !info.hCursor.is_invalid()
+}
+
+fn allow_edge(reveal: bool, only_max: bool, elsewhere: bool, fullscreen: bool, local_game: bool, pointer: bool) -> bool {
+    if local_game {
+        return reveal && fullscreen && pointer;
+    }
+    only_max || (reveal && (elsewhere || fullscreen))
+}
+
 const FULLSCREEN_POLL: Duration = Duration::from_millis(150);
 const EDGE_POLL: Duration = Duration::from_millis(16);
 const EXIT_GRACE: Duration = Duration::from_millis(145);
@@ -538,10 +553,12 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             } else {
                 st.cover = 0;
             }
-            // Do not steal aim from a foreground game. Other displays remain independent.
+            // The desktop pointer is available in game menus. Keep game mode
+            // quiet during captured gameplay and leave other monitors independent.
+            let pointer = !local_game || (fullscreen && visible_pointer());
             if keep {
                 full = false;
-            } else if full && ((reveal && (covered_elsewhere || (fullscreen && !local_game))) || only_max) {
+            } else if full && allow_edge(reveal, only_max, covered_elsewhere, fullscreen, local_game, pointer) {
                 edge_eligible = true;
                 if let Some(c) = cursor {
                     let wait = if only_max { MAXIMIZED_DWELL } else { FULLSCREEN_DWELL };
@@ -665,6 +682,18 @@ mod tests {
         reconcile_docks(&mut per, &docks);
         assert_eq!(per[1].visibility_event(1, false), None);
         assert_eq!(per[0].visibility_event(0, false), Some(Event::Fullscreen(0, 1, false)));
+    }
+
+    #[test]
+    fn game_menu_can_reveal_but_captured_play_and_windowed_games_cannot() {
+        assert!(allow_edge(true, false, false, true, true, true));
+        assert!(!allow_edge(true, false, false, true, true, false));
+        assert!(!allow_edge(false, false, false, true, true, true));
+        assert!(!allow_edge(true, false, false, false, true, true));
+        // Video players hide the cursor when idle. Moving still reveals on their screen.
+        assert!(allow_edge(true, false, false, true, false, false));
+        assert!(allow_edge(true, false, true, false, false, false));
+        assert!(allow_edge(false, true, false, false, false, false));
     }
 
     #[test]
