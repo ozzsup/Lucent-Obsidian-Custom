@@ -271,6 +271,16 @@ fn read(device: &IMMDevice, held: &mut Held) -> MicState {
     }
 }
 
+/// Only the endpoint switch for activity updates. Does not open a level
+/// meter, enumerate capturing applications or change any session mute.
+pub fn switch_state() -> Option<bool> {
+    let device=default_mic()?;
+    unsafe {
+        let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL,None).ok()?;
+        volume.GetMute().ok().map(|m| m.as_bool())
+    }
+}
+
 /// Polled by the widget while the dock is visible.
 pub fn state() -> MicState {
     match default_mic() {

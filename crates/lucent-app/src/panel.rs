@@ -84,6 +84,8 @@ pub struct Panel {
     /// Live glass: the capture label behind the card (None = the flat frosted frame), and the card's rect inside the
     /// last captured frame (frame px), with its mean luminance.
     pub live: Option<String>,
+    /// Only transient popups hold the pre-show pixels, and only while visible.
+    temporary_plate: bool,
     inner: [f32; 4],
     lum: f32,
     /// Deep matte frost over the live desktop (Settings, System Settings style): heavy blur, no lens refraction.
@@ -153,6 +155,7 @@ impl Panel {
             opacity: 1.0,
             instance: "panel".into(),
             live: None,
+            temporary_plate: matches!(class, "LucentObsidianToast" | "LucentObsidianPicker" | "LucentObsidianSwitcher"),
             inner: [0.0, 0.0, 32.0, 16.0],
             lum: 0.0,
         };
@@ -244,7 +247,7 @@ impl Panel {
 
     /// Showing a captured desktop (else the flat frosted frame).
     pub fn is_live(&self) -> bool {
-        self.live.is_some() && self.inner != [0.0, 0.0, 32.0, 16.0]
+        self.inner != [0.0, 0.0, 32.0, 16.0]
     }
 
 
@@ -314,6 +317,15 @@ impl Panel {
 
     pub fn show(&mut self) {
         if !self.shown {
+            if self.temporary_plate && self.live.is_none() {
+                let rect=self.card_screen();
+                self.inner=[0.0,0.0,32.0,16.0];
+                if let Some(plate)=crate::backplate::Plate::read(rect) {
+                    self.lum=plate.lum();
+                    self.inner=[0.,0.,plate.width as f32,plate.height as f32];
+                    self.renderer.upload(plate.width,plate.height,&plate.pixels);
+                }
+            }
             self.shown = true;
             if self.topmost {
                 overlay::show_float(self.hwnd);
@@ -336,6 +348,10 @@ impl Panel {
         if self.shown {
             self.shown = false;
             overlay::hide(self.hwnd);
+            if self.temporary_plate && self.live.is_none() && self.is_live() {
+                self.inner=[0.,0.,32.,16.];
+                self.renderer.upload(32,16,&[0x20,0x20,0x20,0xFF].repeat(32*16));
+            }
             self.input = Input::default();
         }
     }
@@ -446,6 +462,12 @@ impl Panel {
         let cx = parts.cx(data, &self.instance);
         let mut out = Frame::default();
         {
+            if self.live.is_none() && self.is_live() {
+                let t=style.theme;
+                let opacity=0.28 + 0.46 * crate::smoothstep(0.14,0.82,self.lum);
+                let shade=[t.menu[0],t.menu[1],t.menu[2],opacity*self.alpha];
+                p.quad(lucent_render::Quad::new(card[0],card[1],card[2],card[3],shade).radius(self.radius));
+            }
             let mut ui = Ui::new(&mut p, self.renderer.text(), &mut self.input, &mut out.acts, &cx, self.alpha);
             f(&mut ui, card);
             // Keyboard focus ring (Tab), in the accent, 3 px outside the control.
@@ -498,6 +520,11 @@ impl Panel {
         // Live: the iOS glass over what is behind, softened over bright backdrops like the dock.
         let lum = if live { (10.0 * crate::smoothstep(0.4, 0.8, self.lum)).round() / 10.0 } else { 0.0 };
         let mut frost = bright_diffusion(frost, lum);
+        if live && self.live.is_none() {
+            // Light text must stay legible even above a white browser page.
+            frost.tint = frost.tint.max(0.15);
+            frost.clarity *= 0.16;
+        }
         if let (true, Some(p)) = (live, &self.ambient) {
             crate::dock::music_veil(&mut frost, p);
         }

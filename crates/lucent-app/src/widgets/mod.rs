@@ -22,6 +22,7 @@ mod activity;
 pub mod ai;
 mod chat;
 pub(crate) mod audio;
+mod center;
 pub mod brand;
 mod calendar;
 mod clipboard;
@@ -168,15 +169,12 @@ const DEFAULT_LAYOUT: &[(&str, &str, &str)] = &[
     ("pin-add-default", "pin-add", "1x1"),
     ("recycle-default", "recycle-bin", "1x1"),
     ("media-default", "media", "2x1"),
-    ("claude-default", "claude", "2x1"),
-    ("cpu-default", "cpu", "1x1"),
     ("weather-default", "weather", "2x1"),
-    ("volume-default", "volume", "1x1"),
-    ("wifi-default", "wifi", "1x1"),
     ("lighting-default", "pc-lighting", "1x1"),
     ("network-default", "network", "1x1"),
     ("keyboard-default", "keyboard", "1x1"),
     ("hidden-tray-default", "hidden-tray", "auto"),
+    ("control-center-default", "control-center", "1x1"),
     ("clock-default", "clock", "1x1"),
 ];
 
@@ -213,7 +211,7 @@ pub const KNOWN: &[(&str, &str)] = &[
     ("github", "3x1"), ("leetcode", "2x1"), ("api-counter", "1x1"), ("quick-toggles", "2x1"), ("cpu", "1x1"), ("ram", "1x1"),
     ("mic", "2x1"), ("top-cpu", "2x1"), ("top-ram", "2x1"), ("gpu", "1x1"), ("cpu-temp", "1x1"), ("network", "2x1"),
     ("battery", "1x1"), ("device-battery", "2x1"), ("storage", "1x1"), ("hidden-tray", "auto"), ("usb", "auto"), ("brightness", "1x1"), ("volume", "1x1"),
-    ("pin-add", "1x1"), ("pc-lighting", "1x1"), ("recycle-bin", "1x1"), ("keyboard", "1x1"), ("clock", "1x1"), ("search", "2x1"), ("world-clocks", "3x1"), ("weather", "2x1"), ("prayer", "2x1"),
+    ("control-center", "1x1"), ("pin-add", "1x1"), ("pc-lighting", "1x1"), ("recycle-bin", "1x1"), ("keyboard", "1x1"), ("clock", "1x1"), ("search", "2x1"), ("world-clocks", "3x1"), ("weather", "2x1"), ("prayer", "2x1"),
     ("recent", "2x1"), ("sun", "2x1"), ("folders", "2x1"), ("stopwatch", "1x1"), ("desktops", "2x1"), ("shelf", "1x1"), ("folder", "auto"), ("games", "2x1"), ("launcher", "1x1"), ("notifications", "1x1"), ("links", "1x1"), ("wifi", "1x1"), ("desk-widgets", "1x1"),
 ];
 
@@ -265,6 +263,7 @@ pub enum Need {
     Usb,
     Brightness,
     Mic,
+    MicSwitch,
     TopProcesses,
     /// System monitor flyout snapshot.
     Details,
@@ -367,6 +366,8 @@ pub trait DockWidget {
     fn flyout(&mut self, _ui: &mut Ui, _r: [f32; 4]) -> f32 {
         0.0
     }
+    /// Use Escape to go back inside a nested panel before closing the flyout.
+    fn back(&mut self) -> bool { false }
     /// The flyout just opened (reset a query, ask for fresh data).
     fn opened(&mut self, _acts: &mut Vec<Act>) {}
     /// Data it reads, `open` = its flyout is open.
@@ -392,6 +393,7 @@ pub trait DockWidget {
 }
 
 pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
+    if id == "control-center" { return Some(Box::new(center::Center::default())); }
     system::make(id)
         .or_else(|| devices::make(id))
         .or_else(|| audio::make(id))
@@ -592,6 +594,10 @@ impl Widgets {
 
     pub fn open_index(&self) -> Option<usize> {
         self.flyout.as_ref().filter(|f| !f.closing).map(|f| f.index)
+    }
+
+    pub fn back(&mut self) -> bool {
+        self.open_index().is_some_and(|i| self.inst[i].back())
     }
 
     /// Widget id of the currently open (not closing) flyout, if any.
@@ -962,7 +968,7 @@ mod tests {
         let settings = lucent_core::storage::settings::Settings::default();
         let items = layout(None,&settings.disabled_modules);
         let ids: Vec<_> = items.iter().map(|it| it.widget.as_str()).collect();
-        for name in ["apps", "pin-add", "recycle-bin","pc-lighting","wifi","network","keyboard","clock"] {
+        for name in ["apps", "pin-add", "recycle-bin","pc-lighting","control-center","network","keyboard","clock"] {
             assert_eq!(ids.iter().filter(|id| **id == name).count(), 1, "{name}");
         }
         assert!(!ids.contains(&"quick-toggles"));
@@ -976,7 +982,7 @@ mod tests {
         let missing: Vec<&str> = KNOWN.iter().map(|&(id, _)| id).filter(|&id| id != "apps" && make(id).is_none()).collect();
         let allowed: Vec<&str> = if lucent_core::win32::power::has_battery() { Vec::new() } else { vec!["battery"] };
         assert_eq!(missing, allowed, "no native widget for {missing:?}");
-        assert_eq!(KNOWN.len(), 68, "65 upstream widgets plus pinning, lighting and recycle bin");
+        assert_eq!(KNOWN.len(), 69, "65 upstream widgets plus pinning, lighting, recycle bin and control center");
     }
 
     #[test]

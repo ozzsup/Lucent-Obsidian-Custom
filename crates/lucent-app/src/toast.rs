@@ -26,7 +26,7 @@ use crate::widgets::ui::{AMBER, glyph, inside};
 const MAX_VISIBLE: usize = 3;
 const DEFAULT_MS: u64 = 8000;
 pub const W: f32 = 360.0;
-const RADIUS: f32 = 20.0;
+const RADIUS: f32 = 22.0;
 /// Card padding; inner radii are `RADIUS - INSET` (concentric).
 const INSET: f32 = 12.0;
 const GAP: f32 = 8.0;
@@ -74,7 +74,13 @@ impl Toast {
         matches!(self.kind.as_deref(), None | Some("system" | "success" | "warning"))
     }
 
+    fn width(&self) -> f32 {
+        if self.id != crate::activity::ID { return W; }
+        match self.kind.as_deref() { Some("playing") => 390., Some("moon" | "sun" | "level") => 244., _ => 316. }
+    }
+
     fn height(&self) -> f32 {
+        if self.id == crate::activity::ID { return 60.; }
         let sub = if self.subtitle.is_some() { 17.0 } else { 0.0 };
         let row = if self.secondary_label.is_some() { 34.0 } else { 0.0 };
         (2.0 * INSET + 20.0 + sub + row).max(60.0)
@@ -188,6 +194,18 @@ pub struct Toasts {
 }
 
 impl Toasts {
+    pub fn observe(&mut self, topic: &str, value: &serde_json::Value) {
+        if matches!(topic, "audio:state" | "media:state") && self.data.apply(topic, value.clone()) {
+            for l in &self.live { l.panel.redraw(); }
+        }
+    }
+
+    pub fn cover(&mut self, key: &str, mips: &[Vec<u8>], uv: [f32;4]) {
+        for l in &mut self.live {
+            if l.spec.kind.as_deref() == Some("playing") { l.panel.set_picture(key,mips,uv); l.panel.redraw(); }
+        }
+    }
+
     pub fn owns(&self, id: WindowId) -> bool {
         self.live.iter().any(|l| l.panel.window.id() == id)
     }
@@ -200,15 +218,19 @@ impl Toasts {
     pub fn push(&mut self, event_loop: &ActiveEventLoop, gpus: &mut Vec<Gpu>, spec: Toast, anchor: Anchor, lang: Lang, exclude: bool) -> Result<(), String> {
         self.anchor = Some(anchor);
         let remaining = Duration::from_millis(spec.duration_ms.unwrap_or(DEFAULT_MS));
-        if let Some(l) = self.live.iter_mut().find(|l| l.spec.id == spec.id && !l.leaving) {
-            l.panel.resize((W, spec.height()));
+        let w = spec.width();
+        let activity = spec.id == crate::activity::ID;
+        if let Some(l) = self.live.iter_mut().find(|l| l.spec.id == spec.id && (!l.leaving || activity)) {
+            l.leaving = false;
+            l.panel.resize((w, spec.height()));
             l.spec = spec;
-            (l.remaining, l.since) = (remaining, Some(Instant::now()));
+            (l.remaining, l.since) = (remaining, (!l.hovered()).then(Instant::now));
+            l.panel.redraw();
             self.relayout();
             return Ok(());
         }
-        let x = anchor.center_x - (W as f64 * anchor.scale / 2.0).round() as i32;
-        let panel = Panel::new(event_loop, gpus, (x, anchor.edge_y), (W, spec.height()), RADIUS, lang, "LucentObsidianToast", exclude)?;
+        let x = anchor.center_x - (w as f64 * anchor.scale / 2.0).round() as i32;
+        let panel = Panel::new(event_loop, gpus, (x, anchor.edge_y), (w, spec.height()), if activity { 30. } else { RADIUS }, lang, "LucentObsidianToast", exclude)?;
         let dir = if anchor.up { 1.0 } else { -1.0 };
         self.live.push(Live { spec, panel, remaining, since: Some(Instant::now()), leaving: false, y: RISE * dir, vy: 0.0, show: 0.0, slot: (x, anchor.edge_y), last: Instant::now() });
         // The oldest beyond three leave.
@@ -228,8 +250,8 @@ impl Toasts {
         let Some(anchor) = self.anchor else { return };
         let heights: Vec<f32> = self.live.iter().rev().map(|l| l.panel.card.1).collect();
         let tops = stack(anchor, &heights);
-        let x = anchor.center_x - (W as f64 * anchor.scale / 2.0).round() as i32;
         for (l, top) in self.live.iter_mut().rev().zip(tops) {
+            let x = anchor.center_x - (l.spec.width() as f64 * anchor.scale / 2.0).round() as i32;
             if l.slot != (x, top) {
                 // Keep the card where it is on screen: the spring carries it to the new slot.
                 let s = l.panel.scale as f32;
@@ -308,12 +330,17 @@ impl Toasts {
         if pos != l.panel.pos {
             l.panel.place(pos);
         }
+        if crate::motion::reduced() { l.show=target; l.y=0.; l.vy=0.; }
         let eased = 1.0 - (1.0 - l.show).powi(3);
-        l.panel.zoom = 0.94 + 0.06 * eased;
+        l.panel.zoom = if l.spec.id == crate::activity::ID { 0.80 + 0.20 * eased } else { 0.94 + 0.06 * eased };
         l.panel.alpha = eased;
         let spec = l.spec.clone();
         let mut dismiss = false;
         let mut frame = l.panel.draw(style, &self.data, |ui, r| {
+            if spec.id == crate::activity::ID {
+                dismiss = crate::activity::paint(ui, r, &spec);
+                return;
+            }
             let (text_c, muted, accent) = (ui.t().text, ui.t().muted, ui.t().accent);
             let rtl = ui.rtl();
             let row = if spec.secondary_label.is_some() { 34.0 } else { 0.0 };

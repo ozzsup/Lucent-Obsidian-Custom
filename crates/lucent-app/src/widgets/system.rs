@@ -600,18 +600,14 @@ impl DockWidget for AddPin {
 }
 
 #[derive(Default)]
-struct Lighting {
+pub(super) struct Lighting {
     night: Option<bool>,
     checked: Option<Instant>,
     pending: Option<std::sync::mpsc::Receiver<Result<bool, String>>>,
 }
 
-impl DockWidget for Lighting {
-    fn width(&mut self, _: &Cx, _: &mut dyn Measure, _: Span, size: &Size) -> f32 {
-        size.height - 2.0 * size.padding
-    }
-
-    fn tile(&mut self, ui: &mut Ui, r: [f32; 4], _: Span) {
+impl Lighting {
+    pub(super) fn poll(&mut self, ui: &mut Ui) -> Option<bool> {
         use lucent_core::win32::pc_lighting;
         use std::sync::mpsc::TryRecvError;
         let cx = ui.cx;
@@ -635,7 +631,13 @@ impl DockWidget for Lighting {
             self.night = pc_lighting::current_night();
             self.checked = Some(Instant::now());
         }
-        if ui.card(r, true) && self.pending.is_none() {
+        self.night
+    }
+
+    pub(super) fn request(&mut self, ui: &mut Ui, target: Option<bool>) {
+        use lucent_core::win32::pc_lighting;
+        let missing = local(ui.cx, "NightLighting unavailable", "NightLighting недоступен");
+        if self.pending.is_none() && (target.is_none() || target != self.night) {
             if let Some(night) = self.night {
                 let (tx, rx) = std::sync::mpsc::channel();
                 self.pending = Some(rx);
@@ -646,6 +648,18 @@ impl DockWidget for Lighting {
                 ui.act(Act::Toast(crate::toast::Toast::new("pc-lighting", "system", missing, None)));
             }
         }
+    }
+}
+
+impl DockWidget for Lighting {
+    fn width(&mut self, _: &Cx, _: &mut dyn Measure, _: Span, size: &Size) -> f32 {
+        size.height - 2.0 * size.padding
+    }
+
+    fn tile(&mut self, ui: &mut Ui, r: [f32; 4], _: Span) {
+        let cx = ui.cx;
+        self.poll(ui);
+        if ui.card(r, true) { self.request(ui, None); }
         let x = r[0] + r[2] * 0.5;
         let y = r[1] + r[3] * 0.5;
         let dark_ink = cx.theme.text[0] + cx.theme.text[1] + cx.theme.text[2] < 1.5;

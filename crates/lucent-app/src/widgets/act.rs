@@ -221,6 +221,7 @@ pub enum Act {
     FloatCopy(String),
     /// The desktop widgets menu: show or remove this widget's desktop card (answered as `desk:toggle`).
     DeskWidget(String),
+    TrackAlerts(bool),
     /// « Paramètres du widget »: (instance, key, value) saved in `widget_options`.
     WidgetOption(String, &'static str, String),
     /// Image files dropped on the dock (outside the shelf): each one floats.
@@ -248,6 +249,7 @@ fn poll_of(need: Need) -> Option<(&'static str, Option<Duration>)> {
         // The worker pushes only on change: the first state is read once.
         Need::Audio => ("audio:state", None),
         Need::Mic => ("mic", Some(s(1))),
+        Need::MicSwitch => ("mic:switch", Some(s(1))),
         Need::TopProcesses => ("top", Some(s(3))),
         Need::Details => ("details", Some(s(2))),
         Need::Desktops => ("desktops", Some(s(1))),
@@ -277,6 +279,7 @@ fn fetch(need: Need, host: &HostRef) -> Value {
         Need::Audio => value(&audio::latest()),
         Need::Brightness => value(&brightness::list()),
         Need::Mic => value(&microphone::state()),
+        Need::MicSwitch => value(&microphone::switch_state()),
         Need::TopProcesses => value(&telemetry::top_processes(6)),
         Need::Details => value(&telemetry::details()),
         Need::Desktops => value(&desktops::list()),
@@ -688,6 +691,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 },
             })
         }
+        Act::TrackAlerts(on) => edit_settings(host, |s| s.automations.track_toast = on),
         Act::WidgetOption(inst, key, v) => edit_settings(host, |s| {
             s.widget_options.entry(inst).or_default().insert(key.into(), v);
         }),

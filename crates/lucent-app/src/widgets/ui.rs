@@ -879,7 +879,9 @@ impl<'a> Ui<'a> {
         let kx = if flip { r[0] + r[2] - fw } else { r[0] + fw };
         let k = 14.0;
         self.quad(Quad::new(kx - k / 2.0, cy - k / 2.0 + 1.0, k, k, [0.0, 0.0, 0.0, 0.3]).radius(k / 2.0).soft(3.0));
-        self.quad(Quad::new(kx - k / 2.0, cy - k / 2.0, k, k, self.t().text).radius(k / 2.0));
+        self.quad(Quad::new(kx - k / 2.0, cy - k / 2.0, k, k, [1.;4]).radius(k / 2.0)
+            .ramp(0., [0.,0.46,1.], [[1.;4],[0.975,0.98,1.,1.],[0.82,0.84,0.90,1.]])
+            .border(0.9,[1.,1.,1.,0.65]));
         out.filter(|o| (o - value).abs() > 1e-4)
     }
 

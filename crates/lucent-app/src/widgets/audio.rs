@@ -210,6 +210,9 @@ pub(crate) fn app_rows(ui: &mut Ui, r: [f32; 4], apps: &[Value], levels: &mut Ha
                 } else {
                     ui.app_icon(text(a, "iconKey"), [ix + 3.0, ry + 11.0, 22.0, 22.0]);
                 }
+                if flag(a,"active") && !app_muted && lvl > 0. {
+                    ui.quad(Quad::new(ix+21.,ry+28.,7.,7.,GREEN).radius(3.5).border(1.,cx.theme.menu));
+                }
                 let inner = [r[0] + 40.0, ry, r[2] - 44.0, row_h];
                 let inner = if cx.rtl { [r[0] + 4.0, ry, r[2] - 44.0, row_h] } else { inner };
                 let name = if flag(a, "isSystem") { cx.t("volume.systemSounds") } else { text(a, "name") };
@@ -272,13 +275,13 @@ fn devices(ui: &mut Ui, r: [f32; 4], y: f32, title: &str, rows: &[Value], n: u64
 
 /// Screens: the laptop panel (WMI) and DDC/CI monitors. Wheel over the tile: ±5 % on every display.
 #[derive(Default)]
-struct Brightness {
+pub(super) struct Brightness {
     local: HashMap<String, Pending>,
 }
 
 impl Brightness {
     /// The displays with any local level applied: (id, label, percent).
-    fn displays(&mut self, cx: &Cx) -> Vec<(String, String, f64)> {
+    pub(super) fn displays(&mut self, cx: &Cx) -> Vec<(String, String, f64)> {
         let all = cx.data.get("brightness");
         let all = all.as_array().map_or(&[][..], Vec::as_slice);
         let first_internal = all.first().is_some_and(|d| flag(d, "internal"));
@@ -305,7 +308,7 @@ impl Brightness {
             .collect()
     }
 
-    fn set(&mut self, ui: &mut Ui, id: &str, v: f64) {
+    pub(super) fn set(&mut self, ui: &mut Ui, id: &str, v: f64) {
         let v = v.clamp(0.0, 100.0).round();
         self.local.insert(id.to_string(), Pending { value: v, at: Instant::now() });
         ui.act(Act::Brightness(id.to_string(), v as u32));

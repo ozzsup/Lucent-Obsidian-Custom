@@ -170,7 +170,7 @@ pub const PAD_Y: f32 = 6.0;
 pub const ROW_INSET: f32 = 6.0;
 pub const SEP_H: f32 = 9.0;
 pub const MIN_W: f32 = 230.0;
-pub const RADIUS: f32 = 20.0;
+pub const RADIUS: f32 = 24.0;
 /// Label start inside a row: 8 px padding, 16 px icon box, 8 px gap.
 pub const LABEL_X: f32 = 32.0;
 

@@ -62,6 +62,8 @@ mod wizard;
 mod shell;
 mod switcher;
 mod toast;
+mod activity;
+mod backplate;
 mod ui;
 mod update;
 mod widgets;
@@ -144,7 +146,7 @@ enum UserEvent {
     /// The cursor moved near dock `0` (screen physical px).
     Cursor(usize, i32, i32),
     /// Escape or a click in another window while a menu of dock `0` is open.
-    Dismiss(usize),
+    Dismiss(usize, bool),
     Apps(Vec<AppEntry>, HashSet<String>),
     /// An icon decoded (None: no icon for that key).
     Icon(String, Option<Vec<Vec<u8>>>),
@@ -216,6 +218,7 @@ struct Options {
     cpu_genie: bool,
     /// Live check of the toast overlay: four sample toasts once the dock shows.
     demo_toasts: bool,
+    open_center: bool,
     /// Live check of the widget picker: open it once the dock shows.
     open_picker: bool,
     /// `--open-settings [tab]`: Settings once the dock shows.
@@ -249,6 +252,7 @@ fn parse_args() -> Result<Options, String> {
             "--test-pill" => o.test_pill = true,
             "--cpu-genie" => o.cpu_genie = true,
             "--demo-toasts" => o.demo_toasts = true,
+            "--control-center" => o.open_center = true,
             "--open-picker" => o.open_picker = true,
             "--setup-wizard" => o.setup_wizard = true,
             RESTART_FLAG => {}
@@ -415,7 +419,7 @@ fn start_cursor_thread(index: usize, proxy: EventLoopProxy<UserEvent>, shared: A
                     front = Some(now_front);
                 }
                 if left || (esc && !was_esc) || (down && !was_down && p.is_some_and(|p| !shared.shape.lock().contains(p))) {
-                    let _ = proxy.send_event(UserEvent::Dismiss(index));
+                    let _ = proxy.send_event(UserEvent::Dismiss(index, esc && !was_esc && !left && !down));
                 }
                 (was_down, was_esc) = (down, esc);
             } else {
@@ -886,6 +890,7 @@ struct Bar {
     /// and the brightness behind it.
     backdrop: GlassBackdrop,
     card_area: Option<RECT>,
+    card_origin: Option<[i32;2]>,
     card_lum: f32,
     lum: f32,
     lum_target: f32,
@@ -1064,6 +1069,9 @@ impl Bar {
 
     fn hide(&mut self) {
         self.shown = false;
+        self.card_area = None;
+        self.card_origin = None;
+        self.renderer.clear_card_source();
         overlay::hide(self.hwnd);
         if self.main() && self.live() {
             graphics::set_paused(true);
@@ -1132,7 +1140,7 @@ impl Bar {
                 eprintln!("lucent-obsidian: {} first frame {}x{}", self.label, size.0, size.1);
             }
             (self.origin, self.frame_size, self.lum_target, self.rel_lum_target) = (Some(origin), size, lum, rel_lum);
-            self.card_lum = card_lum.unwrap_or(self.card_lum);
+            if self.card_origin.is_none() { self.card_lum = card_lum.unwrap_or(self.card_lum); }
             self.force();
         }
     }
@@ -1269,7 +1277,7 @@ impl Bar {
         let captured = self.card_captured();
         let g = &mut self.dock.widgets.glass;
         g.shown = if captured { (g.shown + dt / CARD_GLASS_IN).min(1.0) } else { 0.0 };
-        g.smoke = 0.58 + 0.1 * smoothstep(0.3, 0.8, self.card_lum);
+        g.smoke = 0.32 + 0.39 * smoothstep(0.18, 0.84, self.card_lum);
         let shown = g.shown;
         // The bar's writing eases to dark ink over a bright desktop (the first frame jumps straight to it).
         let ink_goal = if self.live() { ink_target(self.rel_lum_target, self.ink) } else { 0.0 };
@@ -1303,11 +1311,24 @@ impl Bar {
         self.lum = if self.lum < 0.0 { self.lum_target } else { self.lum + (self.lum_target - self.lum) * (1.0 - (-dt / LUM_TAU).exp()) };
         let moving = frame.moving || (self.lum_target - self.lum).abs() > 0.004 || (ink_goal - self.ink).abs() > 0.002 || (captured && shown < 1.0);
 
+        let opening = self.card_area.is_none();
         self.card_area = frame.cards.iter().map(|c| Self::rect_of(self.to_screen(c.0))).fold(self.card_area.filter(|_| !frame.cards.is_empty()), |area, r| {
             let a = area.unwrap_or(r);
             let w = self.window_rect;
             Some(RECT { left: a.left.min(r.left).max(w.left), top: a.top.min(r.top).max(w.top), right: a.right.max(r.right).min(w.right), bottom: a.bottom.max(r.bottom).min(w.bottom) })
         });
+        if self.card_area.is_none() || !self.live() || !dxgi_capture::projects_backdrop() {
+            if self.card_origin.take().is_some() { self.renderer.clear_card_source(); }
+        } else if opening && let Some(area)=self.card_area {
+            let m=self.monitor_rect;
+            let fit=RECT{left:(area.left-32).max(m.left), top:(area.top-32).max(m.top),
+                right:(area.right+32).min(m.right), bottom:(area.bottom+32).min(m.bottom)};
+            if let Some(plate)=backplate::Plate::read(fit) {
+                self.card_lum=plate.lum();
+                self.renderer.set_card_source(plate.width,plate.height,&plate.pixels);
+                self.card_origin=Some([fit.left,fit.top]);
+            }
+        }
         if dxgi_capture::projects_backdrop() {
             let areas = self.dock.backdrop_covers().map(|r| Self::rect_of(self.to_screen(r))).collect();
             self.backdrop.update(areas, now);
@@ -1349,7 +1370,7 @@ impl Bar {
             glass.viewport[1] -= extra * s;
             glass.viewport[3] += 2.0 * extra * s;
         }
-        let cards: Vec<GlassDraw> = match self.origin.filter(|_| shown > 0.0 && self.live()) {
+        let cards: Vec<GlassDraw> = match self.card_origin.or(self.origin).filter(|_| shown > 0.0 && self.live()) {
             Some(o) => {
                 let look = self.card_look();
                 let one = |&([x, y, w, h], alpha): &([f32; 4], f32)| {
@@ -1536,6 +1557,8 @@ struct App {
     /// The toast overlay; when its next timer runs out.
     toasts: toast::Toasts,
     reset_toasts: toast::Toasts,
+    activity: toast::Toasts,
+    events: activity::Events,
     toast_due: Option<Instant>,
     /// The Alt+Tab switcher, built once the dock shows and kept hidden.
     switcher: Option<switcher::Switcher>,
@@ -1833,8 +1856,13 @@ impl App {
     /// What is read whatever the docks show (island, pinned widgets, picker, automations).
     fn extra_needs(&self, needs: &mut Vec<Need>) {
         // The LiveIsland follows the media session whatever the dock shows; pinned widgets read what they read on the bar.
-        // The wheel over app icons sets their volume: the mixer is always read.
-        needs.push(Need::Mixer);
+        // Poll app volume for wheel gestures only while those icons are reachable.
+        if self.bars.iter().any(|b| b.visible() && b.dock.widgets.items.iter().any(|i|i.widget=="apps")) {
+            needs.push(Need::Mixer);
+        }
+        if activity::enabled(&self.settings) {
+            needs.extend([Need::Audio,Need::MicSwitch,Need::Batteries]);
+        }
         // The music bulge and the cover ambiance follow the player even with no music widget on the bar.
         if self.island_item.is_some() || self.settings.sound_wave || self.settings.music_ambiance || self.settings.automations.track_toast {
             needs.push(Need::Media);
@@ -1862,6 +1890,7 @@ impl App {
         if on {
             self.toasts.dismiss_all();
             self.reset_toasts.dismiss_all();
+            self.activity.dismiss_all();
         }
         lucent_core::win32::dock::set_gaming(on);
         lucent_core::win32::working_set::set_quiet(on);
@@ -2141,6 +2170,7 @@ impl App {
             capture_rect: None,
             backdrop: GlassBackdrop::default(),
             card_area: None,
+            card_origin: None,
             card_lum: 0.0,
             lum: -1.0,
             lum_target: 0.0,
@@ -2218,11 +2248,13 @@ impl App {
         } else {
             // Windows (and their capture slots) go before the new ones come.
             let data = self.bars.first_mut().map(|b| std::mem::take(&mut b.dock.widgets.data)).or_else(|| self.kept_data.take());
+            self.video_screens.clear();
             self.bars.clear();
             for (i, m) in wanted.into_iter().enumerate() {
                 match self.create_bar(event_loop, m, i) {
                     Ok(bar) => self.bars.push(bar),
                     Err(e) => {
+                        self.video_screens.clear();
                         self.bars.clear();
                         self.kept_data = data;
                         return Err(e);
@@ -2533,6 +2565,7 @@ impl App {
         }
         self.toasts.set_excluded(exclude);
         self.reset_toasts.set_excluded(exclude);
+        self.activity.set_excluded(exclude);
         for p in &self.pinned {
             if p.panel.live.is_none() {
                 overlay::set_excluded(p.panel.hwnd, exclude);
@@ -2596,10 +2629,12 @@ impl App {
         self.pinned.clear();
         self.toasts = toast::Toasts::default();
         self.reset_toasts = toast::Toasts::default();
+        self.activity = toast::Toasts::default();
         self.picker = None;
         self.settings_panel = None;
         self.wizard = None;
         genie::set_title_bar_hook(false);
+        self.video_screens.clear();
         self.bars.clear();
         set_overlays_hidden(false);
         lucent_core::win32::dock::set_gaming(false);
@@ -2859,9 +2894,10 @@ impl App {
                     is.sync_visible();
                 }
                 // Silent over a fullscreen app (the WebView's overlay was too).
-                if i == 0 && full {
+                if i == 0 && full && (self.gaming.is_some() || self.video_screens.contains(&self.bars[i].monitor_rect)) {
                     self.toasts.dismiss_all();
                     self.reset_toasts.dismiss_all();
+                    self.activity.dismiss_all();
                 }
             }
             watch::Event::AutoHide(i, effect) => {
@@ -2921,6 +2957,7 @@ impl App {
                     if let Some(b) = self.bars.first_mut() {
                         self.kept_data = Some(std::mem::take(&mut b.dock.widgets.data));
                     }
+                    self.video_screens.clear();
                     self.bars.clear();
                     if let Err(e) = self.sync_bars(event_loop) {
                         return self.retry_bars(event_loop, e);
@@ -3012,6 +3049,11 @@ impl App {
                 self.video_screens.retain(|m| *m != mon);
                 if on {
                     self.video_screens.push(mon);
+                    if i == 0 {
+                        self.activity.dismiss_all();
+                        self.toasts.dismiss_all();
+                        self.reset_toasts.dismiss_all();
+                    }
                 }
                 // Always on screen, over maximized apps and games too, except over a fullscreen video.
                 for p in self.pinned.iter_mut().filter(|p| p.notch) {
@@ -3994,6 +4036,7 @@ impl App {
                 self.gpus.clear();
                 self.genie_installed = false;
             }
+            self.video_screens.clear();
             self.bars.clear();
             if let Err(e) = self.sync_bars(event_loop) {
                 self.error = Some(e);
@@ -4292,6 +4335,25 @@ impl App {
     }
 
     /// Where toasts stack: on the main dock's capsule, away from its screen edge.
+    fn activity_anchor(&self) -> Option<toast::Anchor> {
+        let bar = self.bars.iter().find(|b| b.main()).or_else(||self.bars.first())?;
+        if self.gaming.is_some() || self.video_screens.contains(&bar.monitor_rect) || self.settings.do_not_disturb || !activity::enabled(&self.settings) {return None;}
+        let area = bar.monitor_rect;
+        let y = if bar.dock.top() && bar.visible() {
+            let r = bar.to_screen(bar.dock.target_pill());
+            (r[1]+r[3]) as i32
+        } else { area.top };
+        Some(toast::Anchor {center_x: (area.left+area.right)/2, edge_y:y, up:false, scale:bar.scale})
+    }
+
+    fn show_activity(&mut self, event_loop:&ActiveEventLoop, spec:toast::Toast) {
+        let Some(anchor)=self.activity_anchor() else {return};
+        let exclude = self.panels_excluded();
+        if let Err(e)=self.activity.push(event_loop,&mut self.gpus,spec,anchor,self.lang,exclude) {
+            eprintln!("lucent-obsidian: activity: {e}");
+        }
+    }
+
     fn toast_anchor(&self) -> Option<toast::Anchor> {
         let bar = self.bars.first()?;
         // At rest: following a bar that slides in redraws both windows each frame, which halves its frame rate (#207).
@@ -4302,9 +4364,14 @@ impl App {
     }
 
     /// Show a toast. Under « Ne pas déranger » only system ones; none over a fullscreen app.
-    fn toast(&mut self, event_loop: &ActiveEventLoop, t: toast::Toast) {
+    fn toast(&mut self, event_loop: &ActiveEventLoop, mut t: toast::Toast) {
+        if activity::enabled(&self.settings) && t.id.starts_with("pomodoro-") && t.action.is_none() {
+            t.id=activity::ID.into();
+            self.show_activity(event_loop,t);
+            return;
+        }
         let Some(bar) = self.bars.first() else { return };
-        if self.gaming.is_some() || bar.full || (bar.dock.settings.do_not_disturb && !t.is_system()) {
+        if self.gaming.is_some() || self.video_screens.contains(&bar.monitor_rect) || (bar.dock.settings.do_not_disturb && !t.is_system()) {
             return;
         }
         let Some(anchor) = self.toast_anchor() else { return };
@@ -4343,7 +4410,7 @@ impl App {
     }
 
     fn toast_event(&mut self, id: WindowId, event: WindowEvent) {
-        let stack = if self.reset_toasts.owns(id) { &mut self.reset_toasts } else { &mut self.toasts };
+        let stack = if self.activity.owns(id) { &mut self.activity } else if self.reset_toasts.owns(id) { &mut self.reset_toasts } else { &mut self.toasts };
         if !matches!(event, WindowEvent::RedrawRequested) {
             stack.window_event(id, &event);
             return;
@@ -4351,6 +4418,9 @@ impl App {
         let Some(bar) = self.bars.first() else { return };
         let style = panel::Style { settings: &self.settings, theme: &bar.dock.theme, size: &bar.dock.size, lang: self.lang };
         let frame = stack.draw(id, &style);
+        for (key,src) in frame.pictures {
+            if self.requested.insert(key.clone()) { let _=self.pictures.send((key,src)); }
+        }
         for a in frame.acts {
             self.runner.send(a);
         }
@@ -4390,7 +4460,7 @@ impl App {
         }
         // Music starting inside a meeting's window pauses it too (the dock's media state is applied after this).
         if topic == "media:state" {
-            if let Some(t) = self.automations.track(v, self.settings.automations.track_toast) {
+            if let Some(t) = self.automations.track(v, self.settings.automations.track_toast && !activity::enabled(&self.settings)) {
                 self.toast(event_loop, t);
             }
             let Some(bar) = self.bars.first() else { return };
@@ -4494,6 +4564,8 @@ impl ApplicationHandler<UserEvent> for App {
         UPDATES.call_once(|| {
             // Live notification-area icons; its window exists only while the taskbar is replaced.
             lucent_core::win32::tray_host::start(self.host.clone());
+            activity::listen(self.sink.clone());
+            activity::watch_downloads(self.sink.clone());
         });
         if !self.bars.is_empty() {
             return;
@@ -4560,7 +4632,11 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
-            UserEvent::Dismiss(i) => {
+            UserEvent::Dismiss(i, back) => {
+                if back && let Some(bar) = self.bars.get_mut(i) && bar.dock.widgets.back() {
+                    bar.redraw();
+                    return;
+                }
                 let on_widgets = self.settings_panel.as_ref().is_some_and(|p| p.on_widgets_tab());
                 let in_settings = self.settings_panel.as_ref().zip(overlay::cursor()).is_some_and(|(p, (x, y))| {
                     let r = p.panel.card_screen();
@@ -4636,6 +4712,10 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Picture(key, pic) => {
                 self.requested.remove(&key);
                 if let Some((mips, uv)) = pic {
+                    if key.starts_with("activity:") {
+                        self.activity.cover(&key,&mips,uv);
+                        return;
+                    }
                     if key.starts_with("island-") {
                         if let Some(is) = &mut self.island {
                             is.panel.set_picture(&key, &mips, uv);
@@ -4731,6 +4811,7 @@ impl ApplicationHandler<UserEvent> for App {
                     s.game_mode = w.game_mode;
                     s.tray_pinned = w.tray_pinned;
                     s.widget_options = w.widget_options;
+                    s.automations.track_toast = w.automations.track_toast;
                     self.all_looks_follow(&s);
                     self.apply_settings(event_loop, s, false);
                 }
@@ -4888,6 +4969,17 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Data(topic, v) => {
+                let allowed = activity::permitted(&topic, &self.settings);
+                if activity::enabled(&self.settings) && allowed { self.activity.observe(&topic, &v); }
+                if let Some(mut item) = self.events.update(&topic, &v, self.lang).filter(|_| allowed) {
+                    if activity::enabled(&self.settings) {
+                        self.show_activity(event_loop,item);
+                    } else if topic=="lighting:confirmed" {
+                        item.id="nightshift".into();
+                        self.toast(event_loop,item);
+                    }
+                }
+                if matches!(topic.as_str(),"lighting:confirmed"|"download:finished") { return; }
                 if topic == "lyrics" {
                     if let Some(is) = &mut self.island {
                         is.apply(&topic, v.clone());
@@ -5018,7 +5110,7 @@ impl ApplicationHandler<UserEvent> for App {
         if self.island.as_ref().is_some_and(|is| is.panel.window.id() == id) {
             return self.island_event(event);
         }
-        if self.toasts.owns(id) || self.reset_toasts.owns(id) {
+        if self.activity.owns(id) || self.toasts.owns(id) || self.reset_toasts.owns(id) {
             return self.toast_event(id, event);
         }
         if self.switcher.as_ref().is_some_and(|s| s.panel.window.id() == id) {
@@ -5122,6 +5214,14 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
                 if settled {
+                    if i == 0 && self.gaming.is_none() && self.bars[i].visible() && !self.bars[i].full && std::mem::take(&mut self.options.open_center) {
+                        let bar=&mut self.bars[i];
+                        let (_,_,acts)=bar.dock.widgets.ensure_widget_open("control-center");
+                        for a in acts {self.runner.send(a);}
+                        bar.sync_hit(i,&self.watch);
+                        bar.redraw();
+                        self.sync_demand();
+                    }
                     if i == 0 && std::mem::take(&mut self.options.demo_toasts) {
                         self.demo_toasts(event_loop);
                     }
@@ -5441,7 +5541,11 @@ impl ApplicationHandler<UserEvent> for App {
                 self.reset_toasts.set_anchor(a);
             }
         }
-        self.toast_due = self.toasts.tick(now).into_iter().chain(self.reset_toasts.tick(now)).chain(self.automations.reset_due).min();
+        if !self.activity.is_empty() {
+            if let Some(anchor) = self.activity_anchor() { self.activity.set_anchor(anchor); }
+            else { self.activity.dismiss_all(); }
+        }
+        self.toast_due = self.toasts.tick(now).into_iter().chain(self.activity.tick(now)).chain(self.reset_toasts.tick(now)).chain(self.automations.reset_due).min();
         if self.switcher.as_mut().is_some_and(|s| s.tick(now)) {
             self.draw_switcher();
             if let Some(s) = &mut self.switcher {
@@ -5805,6 +5909,7 @@ fn main() {
         island_item: db_island,
         toasts: toast::Toasts::default(),
         reset_toasts: toast::Toasts::default(),
+        activity: Default::default(), events: Default::default(),
         toast_due: None,
         switcher: None,
         win_opened: None,

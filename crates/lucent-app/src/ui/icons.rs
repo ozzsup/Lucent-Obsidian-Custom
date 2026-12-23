@@ -69,6 +69,7 @@ pub fn lucide_mips(name: &str) -> Option<Vec<Vec<u8>>> {
     use resvg::{tiny_skia, usvg};
     let body = match name {
         // Original masks shared visually with the NightShift tray and confirmation.
+        "controls" => r#"<path stroke-width="1.85" d="M2 6.5h3m5 0h12M2 17.5h12m5 0h3"/><circle cx="7.5" cy="6.5" r="2.75"/><circle cx="16.5" cy="17.5" r="2.75"/>"#,
         "shift-sun" => r#"<circle cx="12" cy="12" r="5.25" fill="white" stroke="none"/><path stroke-width="2.1" d="M12 1.5V4M12 20v2.5M1.5 12H4M20 12h2.5M4.6 4.6l1.75 1.75M17.65 17.65l1.75 1.75M4.6 19.4l1.75-1.75M17.65 6.35l1.75-1.75"/>"#,
         "shift-moon" => r#"<path stroke="none" fill="white" d="M10 2.1C-.9 4.25-.3 20.45 10.9 21.9C16.2 22.65 20.15 19.6 21.8 15.1C14.15 18.3 6.6 10.6 10 2.1ZM17 1.8Q17.55 5.85 21.5 6.4Q17.55 7.05 17 11Q16.4 7.05 12.5 6.4Q16.4 5.85 17 1.8Z"/>"#,
         _ => super::lucide::ICONS.iter().find(|(n, _)| *n == name)?.1,
@@ -380,7 +381,7 @@ mod tests {
 
     #[test]
     fn nightshift_symbols_have_ink_and_transparent_margins() {
-        for name in ["shift-moon", "shift-sun"] {
+        for name in ["shift-moon", "shift-sun", "controls"] {
             let mips = lucide_mips(name).unwrap();
             let slot = &mips[3];
             assert_eq!(slot.len(), 16 * 16 * 4);

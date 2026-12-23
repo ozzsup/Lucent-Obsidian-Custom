@@ -176,6 +176,7 @@ pub struct GlassRenderer {
     comp_uniforms: wgpu::Buffer,
     /// Raw capture (BGRA), reused until the captured region changes size.
     source: Option<Target>,
+    card_source: Option<Target>,
     /// The capsule's frost, and the cards' (deeper, made only while one is open).
     blurs: [Blur; 2],
     frame_seq: u64,
@@ -540,6 +541,7 @@ impl GlassRenderer {
             comp,
             comp_uniforms,
             source: None,
+            card_source: None,
             blurs,
             frame_seq: 0,
             staged: 0,
@@ -613,6 +615,7 @@ impl GlassRenderer {
     /// Drop scratch resources for a hidden dock. Keep the captured input and live
     /// image layers so the very first frame after a game has the correct contents.
     pub fn release_transient(&mut self) {
+        self.clear_card_source();
         self.text.release_layouts();
         self.ui.release_transient(&self.device);
         self.blurs.iter_mut().for_each(|b| b.clear());
@@ -641,11 +644,28 @@ impl GlassRenderer {
     }
 
     /// (Re)build the pyramid for `levels` and the bind groups that read it. Same sizes as the WebGL version.
+    /// Keep a still popup independent of the continually updated dock band.
+    pub fn set_card_source(&mut self, width:u32, height:u32, pixels:&[u8]) {
+        self.clear_card_source();
+        if width == 0 || height == 0 || width > 4096 || height > 4096 || pixels.len() != (width*height*4) as usize { return; }
+        let source = target(&self.device, width, height, wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, "popup plate");
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &source.tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            pixels, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width*4), rows_per_image: Some(height) },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 });
+        self.card_source = Some(source);
+        self.staged(pixels.len());
+    }
+
+    pub fn clear_card_source(&mut self) {
+        if self.card_source.take().is_some() { self.blurs[1].clear(); }
+    }
+
     fn ensure_chain(&mut self, b: usize, levels: u32) {
         if self.blurs[b].levels == levels && !self.blurs[b].chain.is_empty() {
             return;
         }
-        let source = self.source.as_ref().expect("source texture");
+        let source = (if b == 1 { self.card_source.as_ref() } else { None }).or(self.source.as_ref()).expect("source texture");
         let (sw, sh) = (source.w, source.h);
         let size = |level: u32| ((sw as f32 / 2f32.powi(level as i32)).round().max(1.0) as u32, (sh as f32 / 2f32.powi(level as i32)).round().max(1.0) as u32);
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
@@ -694,14 +714,14 @@ impl GlassRenderer {
     /// Record blur chain `b` when the frame or the optics changed since the last one.
     fn encode_blur(&mut self, b: usize, encoder: &mut wgpu::CommandEncoder, frost: &Frost) {
         let levels = frost.levels.clamp(2, 6);
-        let key = (self.frame_seq, levels, frost.offset.to_bits(), frost.gauss.to_bits());
+        let key = (if b == 1 && self.card_source.is_some() { 0 } else { self.frame_seq }, levels, frost.offset.to_bits(), frost.gauss.to_bits());
         self.ensure_chain(b, levels);
         if self.blurs[b].key == Some(key) {
             return;
         }
         self.blurs[b].key = Some(key);
         let blur = &self.blurs[b];
-        let source = self.source.as_ref().expect("source texture");
+        let source = (if b == 1 { self.card_source.as_ref() } else { None }).or(self.source.as_ref()).expect("source texture");
         let passes = blur.chain.len();
         let mut slots = [0u8; (SLOT * MAX_PASSES) as usize];
         for k in 0..passes {
@@ -751,9 +771,9 @@ impl GlassRenderer {
     }
 
     /// Where `glass` is drawn in the target and its uniforms.
-    fn uniforms(&self, glass: &GlassDraw) -> ([f32; 4], CompU) {
+    fn uniforms(&self, b: usize, glass: &GlassDraw) -> ([f32; 4], CompU) {
         let (look, hover) = (&glass.look, &glass.hover);
-        let source = self.source.as_ref().expect("source texture");
+        let source = (if b == 1 { self.card_source.as_ref() } else { None }).or(self.source.as_ref()).expect("source texture");
         // The composite covers the capsule's viewport only; the rest of the (large) window stays cleared.
         let (tw, th) = (self.config.width as f32, self.config.height as f32);
         let [vx0, vy0, vw0, vh0] = glass.viewport;
@@ -846,7 +866,7 @@ impl GlassRenderer {
             .chain(cards)
             .enumerate()
             .map(|(i, g)| {
-                let (view, u) = self.uniforms(g);
+                let (view, u) = self.uniforms(i.min(1), g);
                 let at = i * SLOT as usize;
                 slots[at..at + std::mem::size_of::<CompU>()].copy_from_slice(bytemuck::bytes_of(&u));
                 view

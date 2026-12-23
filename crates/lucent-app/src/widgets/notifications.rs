@@ -31,7 +31,7 @@ fn refused(cx: &Cx) -> bool {
 
 /// The app's name and time, then the title, then up to two lines of text.
 fn row_h(n: &Value) -> f32 {
-    16.0 + 16.0 + TITLE_H + body_lines(n).len() as f32 * LINE_H
+    16.0 + 24.0 + TITLE_H + body_lines(n).len() as f32 * LINE_H
 }
 
 fn body_lines(n: &Value) -> Vec<&str> {
@@ -88,82 +88,7 @@ impl DockWidget for Notifications {
     }
 
     fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
-        let cx = ui.cx;
-        let (text_c, muted_c, faint) = (cx.theme.text, cx.theme.muted, cx.theme.faint);
-        let notes = list(cx.data.get("notifications"), "notes");
-        let mut y = r[1];
-        let end = if cx.rtl { r[0] } else { r[0] + r[2] };
-        ui.label(cx.t("widget.notifications.name"), cx.size.font, 600, r[0], r[2], y + 10.0, Align::Start, text_c);
-        if !notes.is_empty() && ui.pill_button(end, y + 10.0, cx.t("notifications.clearAll"), 11.5, !cx.rtl).1 {
-            ui.act(Act::NotesClear);
-        }
-        y += 28.0;
-        if refused(cx) {
-            y += 6.0;
-            y += ui.wrapped(cx.t("notifications.offHint"), 12.0, 400, r[0], r[2], y, 17.0, muted_c) + 12.0;
-            if ui.pill_button(if cx.rtl { r[0] + r[2] } else { r[0] }, y + 12.0, cx.t("notifications.allow"), 12.0, cx.rtl).1 {
-                ui.act(Act::Open("ms-settings:privacy-notifications".into()));
-                ui.close_flyout = true;
-            }
-            return y + 28.0 - r[1];
-        }
-        if notes.is_empty() {
-            ui.label(cx.t("notifications.none"), 12.0, 400, r[0], r[2], y + 20.0, Align::Center, muted_c);
-            return y + 40.0 - r[1];
-        }
-        let content: f32 = notes.iter().map(row_h).sum();
-        // `r[3]` is the room left (the notch's hub is shorter than the flyout).
-        let view = content.min(VIEW).min((r[1] + r[3] - y).max(0.0));
-        let today = cx.now.date_naive();
-        ui.scroll(1, [r[0], y, r[2], view], content, |ui, off| {
-            let mut ry = y - off;
-            for n in notes {
-                let h = row_h(n);
-                if ry + h < y || ry > y + view {
-                    ry += h;
-                    continue;
-                }
-                let b = [r[0], ry, r[2], h - 2.0];
-                let hovered = ui.hovered(b);
-                if hovered {
-                    ui.quad(Quad::new(b[0], b[1], b[2], b[3], cx.theme.card_hover).radius(8.0));
-                }
-                let (id, aumid) = (num(n, "id").unwrap_or(0.0) as u32, text(n, "aumid"));
-                let icon = [ui.at(b, 8.0, 22.0), ry + 9.0, 22.0, 22.0];
-                if aumid.is_empty() {
-                    ui.glyph(glyph::BELL, 14.0, icon[0] + 11.0, icon[1] + 11.0, muted_c);
-                } else {
-                    ui.app_icon(&format!(r"shell:AppsFolder\{aumid}"), icon);
-                }
-                let x = 40.0;
-                let w = b[2] - x - 10.0;
-                let cross = [ui.at(b, b[2] - 28.0, 22.0), ry + 5.0, 22.0, 22.0];
-                let when = chrono::Local.timestamp_millis_opt(num(n, "at").unwrap_or(0.0) as i64).single();
-                let when = when.map(|t| if t.date_naive() == today { format::time(cx.lang, &cx.settings.time_format, &t) } else { t.format("%d/%m").to_string() }).unwrap_or_default();
-                ui.label(text(n, "app"), 11.0, 500, ui.at(b, x, w - 60.0), w - 60.0, ry + 15.0, Align::Start, muted_c);
-                // The cross takes the time's place under the pointer.
-                let dismiss = hovered && ui.icon_button(cross, glyph::CLOSE, 10.0, with_alpha(muted_c, 0.9), None);
-                if !hovered {
-                    ui.label(&when, 10.5, 400, ui.at(b, b[2] - 70.0, 60.0), 60.0, ry + 15.0, Align::End, faint);
-                }
-                ui.label(text(n, "title"), 12.5, 600, ui.at(b, x, w), w, ry + 16.0 + 16.0, Align::Start, text_c);
-                for (i, line) in body_lines(n).into_iter().enumerate() {
-                    ui.label(line, 12.0, 400, ui.at(b, x, w), w, ry + 32.0 + TITLE_H * 0.9 + i as f32 * LINE_H, Align::Start, muted_c);
-                }
-                if dismiss {
-                    ui.act(Act::NoteDismiss(id));
-                } else if !ui.hovered(cross) && ui.clicked(b) {
-                    // shortcut: opens the app, not the exact message: Windows gives other programs no way to replay a toast's own action.
-                    if !aumid.is_empty() {
-                        ui.act(Act::Launch(format!(r"shell:AppsFolder\{aumid}")));
-                    }
-                    ui.act(Act::NoteDismiss(id));
-                    ui.close_flyout = true;
-                }
-                ry += h;
-            }
-        });
-        y + view - r[1]
+        inbox(ui,r,false)
     }
 
     fn opened(&mut self, acts: &mut Vec<Act>) {
@@ -173,4 +98,84 @@ impl DockWidget for Notifications {
     fn needs(&self, _open: bool) -> Vec<Need> {
         vec![Need::Notifications]
     }
+}
+
+pub(super) fn inbox(ui: &mut Ui, r: [f32; 4], compact:bool) -> f32 {
+    let cx = ui.cx;
+    let (text_c, muted_c, faint) = (cx.theme.text, cx.theme.muted, cx.theme.faint);
+    let notes = list(cx.data.get("notifications"), "notes");
+    let mut y = r[1];
+    let end = if cx.rtl { r[0] } else { r[0] + r[2] };
+    ui.label(if compact { "Windows" } else { cx.t("widget.notifications.name") }, cx.size.font, 600, r[0], r[2], y + 10.0, Align::Start, text_c);
+    if !notes.is_empty() && ui.pill_button(end, y + 10.0, cx.t("notifications.clearAll"), 11.5, !cx.rtl).1 {
+        ui.act(Act::NotesClear);
+    }
+    y += 28.0;
+    if refused(cx) {
+        y += 6.0;
+        y += ui.wrapped(cx.t("notifications.offHint"), 12.0, 400, r[0], r[2], y, 17.0, muted_c) + 12.0;
+        if ui.pill_button(if cx.rtl { r[0] + r[2] } else { r[0] }, y + 12.0, cx.t("notifications.allow"), 12.0, cx.rtl).1 {
+            ui.act(Act::Open("ms-settings:privacy-notifications".into()));
+            ui.close_flyout = true;
+        }
+        return y + 28.0 - r[1];
+    }
+    if notes.is_empty() {
+        ui.label(cx.t("notifications.none"), 12.0, 400, r[0], r[2], y + 20.0, Align::Center, muted_c);
+        return y + 40.0 - r[1];
+    }
+    let content: f32 = notes.iter().map(row_h).sum();
+    // `r[3]` is the room left (the notch's hub is shorter than the flyout).
+    let view = content.min(VIEW).min((r[1] + r[3] - y).max(0.0));
+    let today = cx.now.date_naive();
+    ui.scroll(1, [r[0], y, r[2], view], content, |ui, off| {
+        let mut ry = y - off;
+        for n in notes {
+            let h = row_h(n);
+            if ry + h < y || ry > y + view {
+                ry += h;
+                continue;
+            }
+            let b = [r[0], ry, r[2], h - 6.0];
+            let mut fill = cx.theme.text;
+            let hovered=ui.hovered(b);
+            fill[3] = if hovered { 0.13 } else { 0.067 };
+            let edge = with_alpha(cx.theme.text,0.12);
+            ui.quad(Quad::new(b[0],b[1],b[2],b[3],fill).radius(15.).border(0.9,edge));
+            let (id, aumid) = (num(n, "id").unwrap_or(0.0) as u32, text(n, "aumid"));
+            let icon = [ui.at(b, 8.0, 22.0), ry + 9.0, 22.0, 22.0];
+            if aumid.is_empty() {
+                ui.glyph(glyph::BELL, 14.0, icon[0] + 11.0, icon[1] + 11.0, muted_c);
+            } else {
+                ui.app_icon(&format!(r"shell:AppsFolder\{aumid}"), icon);
+            }
+            let x = 40.0;
+            let w = b[2] - x - 10.0;
+            let cross = [ui.at(b, b[2] - 28.0, 22.0), ry + 5.0, 22.0, 22.0];
+            let when = chrono::Local.timestamp_millis_opt(num(n, "at").unwrap_or(0.0) as i64).single();
+            let when = when.map(|t| if t.date_naive() == today { format::time(cx.lang, &cx.settings.time_format, &t) } else { t.format("%d/%m").to_string() }).unwrap_or_default();
+            ui.label(text(n, "app"), 11.0, 500, ui.at(b, x, w - 60.0), w - 60.0, ry + 15.0, Align::Start, muted_c);
+            // The cross takes the time's place under the pointer.
+            let dismiss = hovered && ui.icon_button(cross, glyph::CLOSE, 10.0, with_alpha(muted_c, 0.9), None);
+            if !hovered {
+                ui.label(&when, 10.5, 400, ui.at(b, b[2] - 70.0, 60.0), 60.0, ry + 15.0, Align::End, faint);
+            }
+            ui.label(text(n, "title"), 12.5, 600, ui.at(b, x, w), w, ry + 16.0 + 16.0, Align::Start, text_c);
+            for (i, line) in body_lines(n).into_iter().enumerate() {
+                ui.label(line, 12.0, 400, ui.at(b, x, w), w, ry + 32.0 + TITLE_H * 0.9 + i as f32 * LINE_H, Align::Start, muted_c);
+            }
+            if dismiss {
+                ui.act(Act::NoteDismiss(id));
+            } else if !ui.hovered(cross) && ui.clicked(b) {
+                // shortcut: opens the app, not the exact message: Windows gives other programs no way to replay a toast's own action.
+                if !aumid.is_empty() {
+                    ui.act(Act::Launch(format!(r"shell:AppsFolder\{aumid}")));
+                }
+                ui.act(Act::NoteDismiss(id));
+                ui.close_flyout = true;
+            }
+            ry += h;
+        }
+    });
+    y + view - r[1]
 }

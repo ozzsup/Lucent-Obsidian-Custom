@@ -273,7 +273,10 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     let s = clamp(-d / (26.0 * dpr * (1.0 + 0.5 * dropW)), 0.0, 1.0);
     let h = sqrt(max(0.0, 1.0 - (1.0 - s) * (1.0 - s)));
     let rimF = 1.0 - h;
-    let bend = pw(rimF, 1.85);
+    // A broad shoulder and a narrow foot bend the same background line
+    // continuously through the edge, including the corners of tall panels.
+    let shoulderF = 1.0 - smoothstep(0.0, 1.0, s);
+    let bend = 0.62 * pw(rimF, 1.28) + 0.29 * shoulderF;
 
     // Rays through the tilted rim bend inward, so the rim shows the desktop further inside.
     var uv = puv - n * bend * max(u_refract(), 14.0 * dpr * dropW) * (1.0 + 0.35 * prox + 0.5 * dropW) / pill_size;
@@ -288,8 +291,8 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
 
     // Prism rim: R and B pulled apart along the normal, outermost 3px bevel only, none under the droplet.
     let bevel2 = smoothstep(-mix(3.0, 12.0, dropW) * dpr, 0.0, d);
-    let disp = n * mix(0.0018 * (1.0 - prox), 0.0035, dropW) * bevel2 * vec2f(1.0, pill_size.x / pill_size.y);
-    let centreSharp = 0.55 * (1.0 - smoothstep(0.4, 0.8, u_lum()));
+    let disp = n * mix(0.36 * (1.0 - prox), 0.85, dropW) * bevel2 * dpr / pill_size;
+    let centreSharp = 0.27 * (1.0 - smoothstep(0.4, 0.8, u_lum()));
     let sharpMix = u_clarity() * mix(centreSharp, 1.0, pw(rimF, 0.8));
     var col: vec3f;
     col.r = mix(frost(uv + disp).r, clearTex(uv + disp).r, sharpMix);
@@ -298,12 +301,16 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
 
     // Vibrancy: luminance-preserving saturation boost.
     let luma = dot(col, vec3f(0.2126, 0.7152, 0.0722));
-    col = max(mix(vec3f(luma), col, u_vibrancy()), vec3f(0.0));
+    col = max(mix(vec3f(luma), col, min(1.24, u_vibrancy())), vec3f(0.0));
 
     // Adaptive veil from the scene luminance, then a faint white lift.
     let veil = clamp(0.26 * cu.tint.a + 0.07 * smoothstep(0.35, 0.95, u_lum()) + 0.04 * smoothstep(0.55, 0.98, luma), 0.0, 0.9);
     col = mix(col, cu.tint.rgb, veil);
     col = mix(col, vec3f(1.0), 0.02 + 0.2 * cu.tint.a);
+
+    // A soft graphite floor on near-black desktops keeps the body legible.
+    let nightFloor = (1.0 - smoothstep(0.0, 0.22, luma)) * min(1.0,u_rim());
+    col += vec3f(0.067,0.071,0.085) * nightFloor;
 
     // Chosen glass tint sweeping left -> right across the palette.
     let sweep = mix(mix(cu.amb0.rgb, cu.amb1.rgb, clamp(puv.x * 2.0, 0.0, 1.0)), cu.amb2.rgb, clamp(puv.x * 2.0 - 1.0, 0.0, 1.0));
@@ -323,13 +330,16 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     col = mix(col, hl, min(fresnel * max(u_rim(), dropW) * (0.18 + 0.34 * top + 0.12 * bottom) * (1.0 + 1.6 * dropW), 1.0));
     // Definition line just inside the rim, only over bright desktops.
     let defLine = smoothstep(-2.4 * dpr, -1.6 * dpr, d) * (1.0 - smoothstep(-1.2 * dpr, -0.8 * dpr, d));
-    col *= 1.0 - defLine * 0.2 * smoothstep(0.45, 0.95, u_lum()) * step(0.001, u_rim());
+    let keyLight = smoothstep(-0.88, 0.90, dot(n, vec2f(-0.58, 0.81)));
+    col *= 1.0 - defLine * (0.25 - 0.14 * keyLight) * min(1.0,u_rim());
+    let silver = smoothstep(-1.85*dpr,-0.45*dpr,d) * (1.0-smoothstep(-0.45*dpr,0.35*dpr,d));
+    col = mix(col,hl,silver*(0.055+0.29*keyLight)*u_rim());
     // Layer 2: thick-glass top lip lit from above.
-    col = mix(col, hl, pw(rimF, 1.3) * top * (1.0 - fresnel) * 0.34 * u_rim());
+    col = mix(col, hl, pw(rimF, 1.3) * top * (1.0 - fresnel) * 0.22 * u_rim());
     // Polished sheen over the upper glass.
-    col = mix(col, hl, smoothstep(0.05, 1.0, p.y / hp.y) * (1.0 - fresnel) * 0.11 * u_rim());
+    col = mix(col, hl, smoothstep(0.05, 1.0, p.y / hp.y) * (1.0 - fresnel) * 0.065 * u_rim());
     // Caustic along the bottom inside edge.
-    col = mix(col, hl, pw(rimF, 1.6) * bottom * (1.0 - fresnel) * 0.14 * u_rim());
+    col = mix(col, hl, pw(rimF, 1.6) * bottom * (1.0 - fresnel) * 0.21 * u_rim());
     // Specular glint gliding along the warped rim with the cursor.
     let centreSide = select(smoothstep(0.0, 0.95, -n.y), top, u_edgeDir() > 0.0);
     let band = smoothstep(-5.0 * dpr, -0.5 * dpr, d) * (1.0 - smoothstep(-0.5 * dpr, 0.6 * dpr, d));

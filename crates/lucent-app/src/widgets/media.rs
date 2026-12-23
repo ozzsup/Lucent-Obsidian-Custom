@@ -31,7 +31,7 @@ pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
     }
 }
 
-fn hash_key(prefix: &str, s: &str) -> String {
+pub(crate) fn hash_key(prefix: &str, s: &str) -> String {
     let mut h = DefaultHasher::new();
     s.hash(&mut h);
     format!("{prefix}:{:x}", h.finish())

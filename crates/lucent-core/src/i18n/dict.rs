@@ -146,6 +146,8 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("menu.properties", "Properties", "Propriétés"),
     ("prayer.jakimZone", "JAKIM zone", "Zone JAKIM"),
     ("prayer.jakimZoneHint", "Official times from JAKIM e-Solat for your zone", "Horaires officiels JAKIM e-Solat de votre zone"),
+    ("widget.control-center.name", "Control Center", "Centre de contrôle"),
+    ("widget.control-center.desc", "Sound, displays, Wi-Fi, NightShift and power", "Son, écrans, Wi-Fi, NightShift et alimentation"),
     ("widget.pin-add.name", "Pin an app", "Épingler une application"),
     ("widget.pin-add.desc", "Choose an application or shortcut", "Choisir une application ou un raccourci"),
     ("widget.pc-lighting.name", "PC lighting", "Éclairage du PC"),
