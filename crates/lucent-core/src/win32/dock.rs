@@ -429,19 +429,13 @@ impl AutoHide {
 }
 
 /// Optional long-dwell peek while a fullscreen app has the dock hidden (`fullscreen_dwell_reveal`).
-// 2026-12-08: 650 ms read as « trop long »; a still cursor with no button down still rules out aim flicks.
-pub const FULLSCREEN_DWELL: Duration = Duration::from_millis(120);
-/// The longer rest at the docked edge that shows a dock a maximized window hid (a quick dip to a scrollbar does not).
-pub const MAXIMIZED_DWELL: Duration = Duration::from_millis(600);
-/// Cursor wobble (physical px) that still counts as resting.
-pub const DWELL_JITTER_PX: i32 = 2;
+/// A short intentional contact. Sliding along the edge should not reset it.
+pub const FULLSCREEN_DWELL: Duration = Duration::from_millis(60);
+pub const MAXIMIZED_DWELL: Duration = FULLSCREEN_DWELL;
 
-/// Pure: the cursor must rest at the docked edge, still and with no mouse button down, for
-/// `FULLSCREEN_DWELL`. A downward aim flick never qualifies: it moves, usually holds a button, and
-/// games pin the cursor to their own window centre anyway.
 #[derive(Debug, Default)]
 pub struct EdgeDwell {
-    since: Option<(POINT, Instant)>,
+    since: Option<Instant>,
 }
 
 impl EdgeDwell {
@@ -449,21 +443,12 @@ impl EdgeDwell {
         self.step_for(at_edge, button_down, cursor, now, FULLSCREEN_DWELL)
     }
 
-    /// `step` with its own rest time.
-    pub fn step_for(&mut self, at_edge: bool, button_down: bool, cursor: POINT, now: Instant, wait: Duration) -> bool {
+    pub fn step_for(&mut self, at_edge: bool, button_down: bool, _cursor: POINT, now: Instant, wait: Duration) -> bool {
         if !at_edge || button_down {
-            self.since = None;
+            self.reset();
             return false;
         }
-        match self.since {
-            Some((p, t)) if (p.x - cursor.x).abs() <= DWELL_JITTER_PX && (p.y - cursor.y).abs() <= DWELL_JITTER_PX => {
-                now.duration_since(t) >= wait
-            }
-            _ => {
-                self.since = Some((cursor, now));
-                false
-            }
-        }
+        now.duration_since(*self.since.get_or_insert(now)) >= wait
     }
 
     pub fn reset(&mut self) {
@@ -526,15 +511,17 @@ mod hold_tests {
     }
 
     #[test]
-    fn a_long_rest_at_the_edge_shows_a_dock_a_maximized_window_hid() {
+    fn edge_contact_accepts_sideways_motion_but_ignores_dragging_and_quick_dips() {
         let t = Instant::now();
         let ms = |n| t + Duration::from_millis(n);
         let p = POINT { x: 500, y: 1439 };
         let mut d = EdgeDwell::default();
         assert!(!d.step_for(true, false, p, t, MAXIMIZED_DWELL));
         // A quick dip (a scrollbar, the window's bottom row) is not enough.
-        assert!(!d.step_for(true, false, p, ms(300), MAXIMIZED_DWELL));
-        assert!(d.step_for(true, false, p, ms(600), MAXIMIZED_DWELL));
+        assert!(!d.step_for(true, false, p, ms(25), MAXIMIZED_DWELL));
+        assert!(d.step_for(true, false, POINT { x: 810, y: 1437 }, ms(60), MAXIMIZED_DWELL));
+        assert!(!d.step(false, false, p, ms(92)));
+        assert!(!d.step(true, false, p, ms(160)));
         // A button down or the cursor leaving the edge starts over.
         assert!(!d.step_for(true, true, p, ms(700), MAXIMIZED_DWELL));
         assert!(!d.step_for(true, false, p, ms(800), MAXIMIZED_DWELL));

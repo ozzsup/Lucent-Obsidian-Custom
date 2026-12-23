@@ -223,6 +223,23 @@ pub fn actual_rect(hwnd: HWND) -> Option<RECT> {
     (!unsafe { IsIconic(hwnd) }.as_bool() && unsafe { GetWindowRect(hwnd, &mut r) }.is_ok()).then_some(r)
 }
 
+/// Obtain the device key without panicking during wake or display reconfiguration.
+pub fn monitor_name(monitor: HMONITOR) -> Option<String> {
+    use windows::Win32::Graphics::Gdi::MONITORINFOEXW;
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if !unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool() {
+        return None;
+    }
+    let len = info.szDevice.iter().position(|&ch| ch == 0).unwrap_or(info.szDevice.len());
+    (len > 0).then(|| String::from_utf16_lossy(&info.szDevice[..len]))
+}
+
+#[test]
+fn disconnected_monitor_has_no_device_key() {
+    assert_eq!(monitor_name(HMONITOR::default()), None);
+}
+
 /// (work area = the monitor minus the taskbar and appbars, the whole monitor), physical px.
 pub fn areas(monitor: HMONITOR) -> Option<(RECT, RECT)> {
     let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };

@@ -160,9 +160,9 @@ fn dropletPx(x: f32) -> f32 {
     let lean = clamp(u_hoverVel() / 1400.0, -1.0, 1.0);
     // Clamped: D3D's tanh is (e^2x - 1) / (e^2x + 1), NaN past x ≈ 44 (inf / inf). A droplet resting far from a
     // column (no cursor yet: x = -10065) made the whole capsule SDF NaN and painted the pad as a solid band.
-    let R = sigma() * (1.0 - 0.3 * lean * tanh(clamp(1.5 * dx / sigma(), -8.0, 8.0)));
+    let R = 1.16 * sigma() * (1.0 - 0.24 * lean * tanh(clamp(1.5 * dx / sigma(), -8.0, 8.0)));
     let u2 = dx * dx / (R * R);
-    return u_hoverActive() * u_dpr() * (13.71 * exp(-0.5 * u2) - 5.21 * exp(-0.125 * u2));
+    return u_hoverActive() * u_dpr() * (20.0 * exp(-0.5 * u2) - 5.0 * exp(-0.125 * u2));
 }
 
 // The music wave along the whole capsule. Faded over the rounded ends.
@@ -190,8 +190,8 @@ fn wavePx(x: f32, hp: vec2f) -> f32 {
 fn sdPill(p: vec2f, hp: vec2f, r: f32) -> f32 {
     let b = dropletPx(p.x) + wavePx(p.x, hp);
     let riding = smoothstep(0.1, 0.9, -u_hoverY());
-    let bc = b * (1.0 - 0.25 * riding);
-    let be = b * 0.32 * riding;
+    let bc = b * (1.0 - 0.16 * riding);
+    let be = b * 0.20 * riding;
     let bTop = select(be, bc, u_edgeDir() > 0.0);
     let bBot = select(bc, be, u_edgeDir() > 0.0);
     let cx = cursorX();
@@ -333,9 +333,12 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     // Specular glint gliding along the warped rim with the cursor.
     let centreSide = select(smoothstep(0.0, 0.95, -n.y), top, u_edgeDir() > 0.0);
     let band = smoothstep(-5.0 * dpr, -0.5 * dpr, d) * (1.0 - smoothstep(-0.5 * dpr, 0.6 * dpr, d));
-    let glint = u_hoverActive() * exp(-dxc * dxc / (1.44 * sigma() * sigma())) * band;
+    let glint = u_hoverActive() * exp(-dxc * dxc / (1.85 * sigma() * sigma())) * band;
     let glintCol = mix(vec3f(1.0), amb, 0.55 * u_ambientMix());
-    col = mix(col, glintCol, glint * u_rim() * (0.38 * centreSide + 0.10));
+    // A soft internal reflection below the narrow highlight follows the local
+    // normal, so the lit crest rolls with the pointer on either dock edge.
+    let shoulder = prox * centreSide * rimF * (1.0 - band);
+    col = mix(col, glintCol, min(1.0, u_rim() * (glint * (0.52 * centreSide + 0.10) + 0.28 * shoulder)));
 
     // Music tint over the whole glass.
     col = mix(col, cu.amb2.rgb, ambLayer(puv, 0.92, 0.34) * u_ambientMix());

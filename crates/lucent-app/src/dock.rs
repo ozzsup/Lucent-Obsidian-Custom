@@ -37,7 +37,7 @@ use crate::ui::drag;
 /// Transparent canvas around the pill (`MAG_HEADROOM` + the pill's 1 px border, as around the WebGL canvas).
 pub const PAD: f32 = 23.0;
 /// Leave space for hover labels, the magnified row and shadows without resizing.
-const COMPACT_ROOM: f32 = 70.0;
+const COMPACT_ROOM: f32 = 76.0;
 /// The music's tallest crest, at « Intensité de la bulle » 200 % (CSS px): with the cursor's droplet and the glass's shadow it
 /// stays inside the room the window keeps beyond the bar (`PAD + COMPACT_ROOM`).
 pub const WAVE_MAX: f32 = 74.0;
@@ -106,7 +106,7 @@ const MENU_ICON: f32 = 15.0;
 const VOL_SHOWN: f32 = 1.4;
 
 /// The app-name label's gap above the capsule (clears the magnified icon and the glass bulge).
-const LABEL_GAP: f32 = 12.0;
+const LABEL_GAP: f32 = magnify::GLASS_BULGE + 5.0;
 const ATTENTION_HALF_PERIOD: Duration = Duration::from_millis(500);
 /// « Bounce »: a jump, a small hop and a pause (s), this many times, then the icon rests until the app asks again.
 const BOUNCE_JUMP: f32 = 0.42;
@@ -4166,8 +4166,8 @@ mod tests {
         assert!(wave_height(0.2, 1.0) < wave_height(0.6, 1.0) && wave_height(0.0, 2.0) == 0.0);
         // A player at 15 % volume (0.39 after the square root) swells the glass like a loud one; a loud one is untouched.
         assert!((0.39 * beat_gain(0.39) - 0.8).abs() < 1e-3 && beat_gain(0.95) == 1.0 && beat_gain(0.0) == 5.0);
-        // Tallest crest, the droplet on it (its 13.71 - 5.21 px peak) and the soft shadow: nothing cut at the window top.
-        assert!(WAVE_MAX + 8.5 + 8.0 <= PAD + COMPACT_ROOM);
+        // Tallest crest, the droplet on it (its full peak) and the soft shadow: nothing cut at the window top.
+        assert!(WAVE_MAX + magnify::GLASS_BULGE + 8.0 <= PAD + COMPACT_ROOM);
     }
 
     #[test]

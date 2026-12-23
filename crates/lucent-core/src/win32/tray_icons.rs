@@ -87,7 +87,7 @@ pub struct TrayIcon {
     pub id: String,
     pub name: String,
     pub exe: String,
-    /// PNG data URL (drawn at its own size) or an icon key (`apps_enum::icon_png`); None = the dock draws its fallback glyph.
+    /// PNG data URL (scaled to the tray preference) or an icon key (`apps_enum::icon_png`); None = the dock draws its fallback glyph.
     pub icon_png: Option<String>,
     /// Lives in the "hidden icons" overflow rather than on the taskbar.
     pub is_hidden_overflow: bool,
@@ -626,6 +626,34 @@ pub(crate) fn sharpest(icon: String, exe: &str, repainted: bool) -> String {
     if same_picture(far, repainted) { exe.to_string() } else { icon }
 }
 
+/// Driver updates leave multiple NotifyIconSettings rows for the same NVIDIA
+/// settings menu under versioned DriverStore paths and the user container.
+/// Keep the entire winning record together so clicks reach the right callback.
+fn merge_driver_icons(icons: &mut Vec<TrayIcon>, live_count: usize) {
+    let container = |item: &TrayIcon| {
+        let file = item.exe.rsplit(['\\', '/']).next().unwrap_or_default();
+        file.eq_ignore_ascii_case("nvdisplay.container.exe") || file.eq_ignore_ascii_case("nvcontainer.exe")
+    };
+    let mut winners: Vec<(usize, usize)> = Vec::new();
+    let mut written = 0;
+    for i in 0..icons.len() {
+        if container(&icons[i]) && !icons[i].name.is_empty() {
+            if let Some((pos, source)) = winners.iter_mut().find(|(pos, _)| icons[*pos].name == icons[i].name) {
+                let rank = |item: &TrayIcon, idx: usize| (item.has_menu, idx < live_count, !item.is_hidden_overflow, item.icon_png.is_some());
+                if rank(&icons[i], i) > rank(&icons[*pos], *source) {
+                    icons.swap(*pos, i);
+                    *source = i;
+                }
+                continue;
+            }
+            winners.push((written, i));
+        }
+        icons.swap(written, i);
+        written += 1;
+    }
+    icons.truncate(written);
+}
+
 pub fn list() -> Vec<TrayIcon> {
     let entries = live_entries();
     // Live UIA names when Windows already exposes the tray (never revealed for this).
@@ -679,6 +707,7 @@ pub fn list() -> Vec<TrayIcon> {
         });
     }
 
+    let live_count = out.len();
     // Fall back to registry entries (`NotifyIconSettings` / `IconStreams`) for apps started before `tray_host` began listening.
     for e in entries {
         let lower = e.exe.to_ascii_lowercase();
@@ -703,6 +732,7 @@ pub fn list() -> Vec<TrayIcon> {
         }
         out.push(TrayIcon { id: e.id, name: apps_enum::tidy_name(&clean_name(&name)).to_string(), is_self: lower == own, exe: e.exe, icon_png, is_hidden_overflow: !e.promoted, has_menu });
     }
+    merge_driver_icons(&mut out, live_count);
     // Taskbar-promoted icons first, then alphabetical (stable while apps come and go).
     out.sort_by(|a, b| a.is_hidden_overflow.cmp(&b.is_hidden_overflow).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     out
@@ -1264,6 +1294,27 @@ pub fn act(id: &str, action: Action) -> Result<Outcome, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_nvidia_settings_menu_keeps_the_live_callback_and_other_apps() {
+        let icon = |exe: &str, name: &str, id: &str, has_menu: bool| super::TrayIcon {
+            exe: exe.into(), name: name.into(), id: id.into(), icon_png: Some(id.into()),
+            is_hidden_overflow: !has_menu, is_self: false, has_menu,
+        };
+        let mut items = vec![
+            icon(r"C:\old\NVDisplay.Container.exe", "Настройки NVIDIA", "old", false),
+            icon("audio.exe", "Sound", "a", true),
+            icon(r"C:\NVIDIA\NvContainer.exe", "Настройки NVIDIA", "active", true),
+            icon("audio.exe", "Sound", "b", true),
+            icon(r"C:\new\NVDisplay.Container.exe", "Настройки NVIDIA", "new", false),
+            icon(r"C:\NVIDIA\NvContainer.exe", "GPU activity", "other", true),
+        ];
+        super::merge_driver_icons(&mut items, 4);
+        assert_eq!(items.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["active", "a", "b", "other"]);
+        assert_eq!(items[0].icon_png.as_deref(), Some("active"));
+        assert!(items[0].has_menu);
+        assert_eq!(items[0].exe, r"C:\NVIDIA\NvContainer.exe");
+    }
+
     #[test]
     fn a_silent_notifier_opens_its_own_app() {
         use super::super::app_search::AppHit;

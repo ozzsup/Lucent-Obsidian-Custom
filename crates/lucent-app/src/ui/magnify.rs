@@ -8,7 +8,7 @@ pub const MAG_PROFILE: [f32; 4] = [1.34, 0.84, 0.92, 1.0];
 pub const MAG_PEAK: f32 = MAG_PROFILE[0];
 pub const MAG_LIFT: f32 = 4.0;
 /// How far the glass capsule swells over the hovered icon (px, toward the screen centre).
-pub const GLASS_BULGE: f32 = 8.5;
+pub const GLASS_BULGE: f32 = 15.0;
 /// Envelope / scale easing rate, 1/s (settles in ~0.22 s, no overshoot).
 pub const SPRING: f32 = 18.0;
 

@@ -25,6 +25,8 @@ fn buttons_down() -> bool {
 }
 
 const FULLSCREEN_POLL: Duration = Duration::from_millis(150);
+const EDGE_POLL: Duration = Duration::from_millis(16);
+const EXIT_GRACE: Duration = Duration::from_millis(145);
 const MONITOR_POLL: Duration = Duration::from_millis(500);
 /// Cursor polls stay fast within this many physical px of a dock (as the Tauri watcher's `POLL_NEAR_PX`).
 const NEAR_PX: i32 = 240;
@@ -176,6 +178,7 @@ struct PerDock {
     auto: AutoHide,
     /// Shown over a fullscreen app by the edge (`fullscreen_reveal`).
     peek: bool,
+    left_at: Option<Instant>,
     dwell: EdgeDwell,
     /// A window animation just landed with the cursor at the edge: it must leave the edge before resting there counts.
     landed: bool,
@@ -195,12 +198,36 @@ impl PerDock {
     fn keep_through_genie(&mut self, genie: bool, landing: bool, fullscreen_app: bool) -> bool {
         if landing {
             (self.peek, self.landed) = (false, true);
+            self.left_at = None;
+            self.dwell.reset();
         }
         let keep = genie && !landing && !fullscreen_app && self.full == Some(false);
         if keep {
             self.hold = FullscreenHold::default();
         }
         keep
+    }
+
+    /// Keep a short bridge between the activation edge and the floating pill.
+    /// This also covers the interval before the first hit rectangles arrive.
+    fn edge_peek(&mut self, d: &Dock, edge: DockEdge, c: POINT, pressed: bool, now: Instant, wait: Duration) -> bool {
+        let at_edge = d.touches_reveal_edge(c, edge);
+        self.landed &= at_edge;
+        if self.peek {
+            let margin = (AUTO_HIDE_MARGIN * d.scale).round() as i32;
+            let nearby = at_edge || near_any(c, &d.rects, margin) || in_edge_gap(c, &d.rects, d.monitor, edge);
+            if nearby || d.hold {
+                self.left_at = None;
+            } else if now.duration_since(*self.left_at.get_or_insert(now)) >= EXIT_GRACE {
+                self.peek = false;
+                self.left_at = None;
+            }
+        } else if self.dwell.step_for(at_edge && !self.landed, pressed, c, now, wait) {
+            self.peek = true;
+            self.left_at = None;
+            self.dwell.reset();
+        }
+        at_edge || self.peek
     }
 
     fn visibility_event(&mut self, index: usize, state: bool) -> Option<Event> {
@@ -418,6 +445,8 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
         let genie = lucent_core::win32::genie::busy();
         let landing = genie && lucent_core::win32::genie::landing(front);
         let mut fast = false;
+        let mut edge_pending = false;
+        let mut edge_eligible = false;
         // « Mode jeu »: a game in front steps every dock back, on every screen, even in a window.
         let (gaming, game_fast) = resolve_gaming(was_gaming, game_mode, fg.as_ref(), &mut un_game_since, now);
         fast |= game_fast;
@@ -474,7 +503,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                     return;
                 }
             }
-            // Only a maximized window hides it (no fullscreen app, no game): a long rest at the edge shows it.
+            // A maximized window and a fullscreen app use the same reveal gesture.
             let local_game = gaming && (!keep_others || fg.as_ref().is_some_and(|f| f.monitor == d.monitor));
             let only_max = hide_max && front_max && !(hide_full && fullscreen) && !local_game;
             let mut full = (hide_full && fullscreen) || (hide_max && front_max);
@@ -509,30 +538,23 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             } else {
                 st.cover = 0;
             }
-            // Over a fullscreen app: a still cursor at the docked edge (no button down) shows the dock until the cursor
-            // leaves it, then it hides again. Always in « Mode jeu »: with the Windows taskbar hidden too, a game in a
-            // window otherwise left no taskbar at all (reported: « gamemode hides my taskbar and i cant get it back »). Not
-            // over a fullscreen game: aiming low brought the bar up mid-game (#73).
-            // No edge reveal over games any more (2026-12-13: nobody used it, and it brought the bar up mid-game): only a
-            // screen whose game is not in front (focus on another screen) gets its bar back at the edge.
+            // Do not steal aim from a foreground game. Other displays remain independent.
             if keep {
                 full = false;
             } else if full && ((reveal && (covered_elsewhere || (fullscreen && !local_game))) || only_max) {
+                edge_eligible = true;
                 if let Some(c) = cursor {
-                    let margin = (AUTO_HIDE_MARGIN * d.scale).round() as i32;
+                    let wait = if only_max { MAXIMIZED_DWELL } else { FULLSCREEN_DWELL };
                     let at_edge = d.touches_reveal_edge(c, edge);
-                    st.landed &= at_edge;
-                    if st.peek {
-                        st.peek = at_edge || near_any(c, &d.rects, margin) || in_edge_gap(c, &d.rects, d.monitor, edge);
-                    } else {
-                        let wait = if only_max { MAXIMIZED_DWELL } else { FULLSCREEN_DWELL };
-                        st.peek = st.dwell.step_for(at_edge && !st.landed, buttons_down(), c, now, wait);
-                    }
-                    fast |= at_edge || st.peek;
+                    fast |= st.edge_peek(d, edge, c, at_edge && buttons_down(), now, wait);
+                    edge_pending |= at_edge && !st.peek && !st.landed;
+                } else {
+                    st.dwell.reset();
                 }
                 full = !st.peek;
             } else {
                 st.peek = false;
+                st.left_at = None;
                 st.dwell.reset();
             }
             // Never behind a fullscreen app: only a dock on screen is put back over the taskbar.
@@ -559,11 +581,11 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             if lost && !send(Event::AutoHide(i, AutoHideEffect::Reveal)) {
                 return;
             }
-            // Edge hover never reveals over a fullscreen app (aim flicks).
+            // Auto-hide and desktop-only rules are separate from fullscreen peeking.
             let hides = auto_hide || app_in_front;
             // A menu, card or drag left open with the pointer away, no button down and another app in front.
             let margin = (AUTO_HIDE_MARGIN * d.scale).round() as i32;
-            let left_open = (hides || full) && d.hold && !genie && !buttons_down() && fg.as_ref().is_none_or(|f| !f.own_process) && cursor.is_some_and(|c| !near_any(c, &d.rects, margin));
+            let left_open = (hides || full || st.peek) && d.hold && !genie && !buttons_down() && fg.as_ref().is_none_or(|f| !f.own_process) && cursor.is_some_and(|c| !near_any(c, &d.rects, margin));
             if st.stale.step(left_open, now) && !send(Event::ReleaseHolds(i)) {
                 return;
             }
@@ -604,9 +626,27 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             }
         }
         let wait = if fast { AUTO_HIDE_POLL } else if !auto_hide && !desktop_only { FULLSCREEN_POLL } else { AUTO_HIDE_IDLE_POLL };
-        match poke.recv_timeout(wait) {
-            Err(RecvTimeoutError::Disconnected) => return,
-            _ => while poke.try_recv().is_ok() {},
+        // Waiting for the 150 ms foreground poll made short edge touches disappear.
+        // Probe just the pointer between polls, without re-enumerating windows.
+        let deadline = Instant::now() + if edge_pending { EDGE_POLL } else { wait };
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let interval = if edge_eligible && !fast { left.min(EDGE_POLL) } else { left };
+            match poke.recv_timeout(interval) {
+                Err(RecvTimeoutError::Disconnected) => return,
+                Ok(()) => {
+                    while poke.try_recv().is_ok() {}
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if Instant::now() >= deadline { break; }
+                    if let Some((x, y)) = crate::overlay::cursor() {
+                        if docks.iter().zip(&per).any(|(d, st)| {
+                            st.full == Some(true) && d.touches_reveal_edge(POINT { x, y }, d.edge.unwrap_or(edge))
+                        }) { break; }
+                    }
+                }
+            }
         }
     }
 }
@@ -625,6 +665,32 @@ mod tests {
         reconcile_docks(&mut per, &docks);
         assert_eq!(per[1].visibility_event(1, false), None);
         assert_eq!(per[0].visibility_event(0, false), Some(Event::Fullscreen(0, 1, false)));
+    }
+
+    #[test]
+    fn peek_is_local_and_survives_the_trip_to_the_icons() {
+        for (x, y, w, h) in [(0, 0, 2560, 1440), (2560, -219, 1080, 1920)] {
+            let monitor = RECT { left: x, top: y, right: x+w, bottom: y+h };
+            let mut dock = Dock { window: monitor, monitor, scale: 1.0, ..Dock::default() };
+            let mut st = PerDock::default();
+            let start = Instant::now();
+            let mut visit = |d: &Dock, x, y, t, down| {
+                st.edge_peek(d, DockEdge::Bottom, POINT { x, y }, down, start+Duration::from_millis(t), FULLSCREEN_DWELL);
+                st.peek
+            };
+            let end = y+h-1;
+            assert!(!visit(&dock, x-1, end, 0, false));
+            assert!(!visit(&dock, x+5, end, 120, true));
+            assert!(!visit(&dock, x+5, end, 140, false));
+            assert!(visit(&dock, x+93, end-2, 205, false));
+            assert!(visit(&dock, x+200, end-21, 220, false));
+            dock.rects.push(RECT { left: x+260, top: end-62, right: x+850, bottom: end-8 });
+            assert!(visit(&dock, x+350, end-40, 320, false));
+            assert!(visit(&dock, x+350, end-40, 610, false));
+            assert!(visit(&dock, x+350, end-300, 650, false));
+            assert!(!visit(&dock, x+350, end-300, 810, false));
+            assert!(!visit(&dock, x+350, end, 825, false));
+        }
     }
 
     #[test]

@@ -860,6 +860,9 @@ struct Bar {
     /// `dock` (primary, main capture) or `dock-<n>` (extra capture of that label).
     label: String,
     monitor: MonitorHandle,
+    // Preserve the key during hotplug. winit 0.30.13 unwraps GetMonitorInfoW
+    // inside MonitorHandle::name, including for monitors Windows just removed.
+    screen_name: String,
     dock: Dock,
     // Dropped before the window it presents to.
     renderer: GlassRenderer,
@@ -1955,7 +1958,7 @@ impl App {
                 s
             }
             n => {
-                if let Some(name) = self.bars.get(n - 1).and_then(|b| b.monitor.name()) {
+                if let Some(name) = self.bars.get(n - 1).map(|b| b.screen_name.clone()) {
                     self.screen_settings.insert(name, s.clone());
                     self.save_screen_settings();
                 }
@@ -1985,10 +1988,10 @@ impl App {
     }
 
     /// The settings of the bar on `monitor`: the app's, with that screen's own look when bars differ per screen.
-    fn settings_for(&self, monitor: &MonitorHandle) -> Settings {
+    fn settings_for(&self, screen_name: &str) -> Settings {
         let mut s = self.settings.clone();
         if s.bars_per_screen {
-            if let Some(own) = monitor.name().and_then(|n| self.screen_settings.get(&n)) {
+            if let Some(own) = self.screen_settings.get(screen_name) {
                 copy_look(&mut s, own);
             }
         }
@@ -1996,20 +1999,20 @@ impl App {
     }
 
     /// Where the bar on `monitor` keeps its own widget layout (`bars_per_screen` only).
-    fn layout_key(&self, monitor: &MonitorHandle) -> Option<String> {
-        self.settings.bars_per_screen.then(|| monitor.name()).flatten().map(|n| format!("layout:{n}"))
+    fn layout_key(&self, screen_name: &str) -> Option<String> {
+        self.settings.bars_per_screen.then(|| format!("layout:{screen_name}"))
     }
 
     /// The stored layout (modules turned off included) of the bar on `monitor`: its own, else the shared one.
-    fn stored_layout_of(&self, monitor: &MonitorHandle) -> Vec<widgets::Item> {
+    fn stored_layout_of(&self, screen_name: &str) -> Vec<widgets::Item> {
         let db = self.host.db();
-        let own = self.layout_key(monitor).and_then(|k| db.kv_get(&k));
+        let own = self.layout_key(screen_name).and_then(|k| db.kv_get(&k));
         widgets::layout(own.or_else(|| db.kv_get("layout")).as_deref(), &[])
     }
 
     /// The shown layout of the bar on `monitor`.
-    fn layout_of(&self, monitor: &MonitorHandle) -> Vec<widgets::Item> {
-        match self.layout_key(monitor).and_then(|k| self.host.db().kv_get(&k)) {
+    fn layout_of(&self, screen_name: &str) -> Vec<widgets::Item> {
+        match self.layout_key(screen_name).and_then(|k| self.host.db().kv_get(&k)) {
             Some(j) => widgets::layout(Some(&j), &self.settings.disabled_modules),
             None => self.layout.clone(),
         }
@@ -2019,21 +2022,22 @@ impl App {
     /// The stored layout (modules turned off included) of the bar being edited.
     fn edit_stored_layout(&self) -> Vec<widgets::Item> {
         match self.edit_bar.checked_sub(1).and_then(|n| self.bars.get(n)) {
-            Some(b) => self.stored_layout_of(&b.monitor),
+            Some(b) => self.stored_layout_of(&b.screen_name),
             None => widgets::layout(self.host.db().kv_get("layout").as_deref(), &[]),
         }
     }
 
     fn edit_layout(&self) -> Vec<widgets::Item> {
         match self.edit_bar.checked_sub(1).and_then(|n| self.bars.get(n)) {
-            Some(b) => self.layout_of(&b.monitor),
+            Some(b) => self.layout_of(&b.screen_name),
             None => self.layout.clone(),
         }
     }
 
     fn create_bar(&mut self, event_loop: &ActiveEventLoop, monitor: MonitorHandle, index: usize) -> Result<Bar, String> {
         let (base, full) = self.base(&monitor).ok_or("GetMonitorInfo failed")?;
-        let mut dock = Dock::new(self.settings_for(&monitor), self.lang);
+        let screen_name = overlay::monitor_name(hmonitor(&monitor)).ok_or("Monitor disconnected during dock creation")?;
+        let mut dock = Dock::new(self.settings_for(&screen_name), self.lang);
         dock.media = self.media.clone();
         dock.set_start_list(self.start_list.clone());
         dock.set_primary(index == 0);
@@ -2109,6 +2113,7 @@ impl App {
         let mut bar = Bar {
             label,
             monitor,
+            screen_name,
             dock,
             renderer,
             window,
@@ -2154,7 +2159,7 @@ impl App {
             stone: None,
             refused: None,
         };
-        bar.dock.set_layout(self.layout_of(&bar.monitor));
+        bar.dock.set_layout(self.layout_of(&bar.screen_name));
         if let Some(m) = &bar.dock.media {
             bar.renderer.set_media(m.w, m.h, &m.frames[self.media_due.map_or(0, |_| bar.dock.media_frame)].0);
         }
@@ -2181,13 +2186,17 @@ impl App {
         lucent_render::set_gpu_choice(gpu_choice(&self.settings));
         lucent_render::set_desktop_pc(!lucent_core::win32::power::has_battery());
         let wanted = self.wanted(event_loop)?;
-        if wanted.is_empty() {
+        if wanted.is_empty() || wanted.iter().any(|m| overlay::monitor_name(hmonitor(m)).is_none()) {
             // Every screen is off or still waking up: the bars wait for the first one that comes back.
             self.rebuild_at = Some(Instant::now() + Duration::from_secs(1));
             return Ok(());
         }
         let same = wanted.len() == self.bars.len()
-            && wanted.iter().zip(&self.bars).all(|(m, b)| m.hmonitor() == b.monitor.hmonitor() && self.base(m).map(|x| x.1) == Some(b.monitor_rect));
+            && wanted.iter().zip(&self.bars).all(|(m, b)| {
+                m.hmonitor() == b.monitor.hmonitor()
+                    && overlay::monitor_name(hmonitor(m)).as_ref() == Some(&b.screen_name)
+                    && self.base(m).map(|x| x.1) == Some(b.monitor_rect)
+            });
         if same {
             for i in 0..self.bars.len() {
                 if let Some((base, _)) = self.base(&self.bars[i].monitor.clone()) {
@@ -3658,7 +3667,7 @@ impl App {
             0 => self.settings.clone(),
             n => {
                 let mut e = self.settings.clone();
-                if let Some(own) = self.bars[n - 1].monitor.name().and_then(|m| self.screen_settings.get(&m)) {
+                if let Some(own) = self.screen_settings.get(&self.bars[n - 1].screen_name) {
                     copy_look(&mut e, own);
                 }
                 e
@@ -3949,7 +3958,7 @@ impl App {
             let apps = new.apps_max != old.apps_max || new.app_order != old.app_order || new.apps_scope != old.apps_scope;
             let n_bars = self.bars.len();
             for i in 0..self.bars.len() {
-                let own = self.settings_for(&self.bars[i].monitor);
+                let own = self.settings_for(&self.bars[i].screen_name);
                 let bar = &mut self.bars[i];
                 // A screen with its own look may need another body (a matte theme over live glass).
                 let shared = if i > 0 && self.body == Body::Live && !new.glass_all_monitors { Body::Solid } else { self.body };
@@ -3962,7 +3971,7 @@ impl App {
                 }
                 bar.dock.apply_settings(own, lang);
                 if new.disabled_modules != old.disabled_modules || new.bars_per_screen != old.bars_per_screen {
-                    let l = self.layout_of(&self.bars[i].monitor);
+                    let l = self.layout_of(&self.bars[i].screen_name);
                     self.bars[i].dock.reload_layout(l);
                 }
                 let bar = &mut self.bars[i];
@@ -4204,12 +4213,12 @@ impl App {
         }
         let json = widgets::layout_json(items);
         // One screen's own layout, or the shared one.
-        let key = self.edit_bar.checked_sub(1).and_then(|n| self.bars.get(n)).and_then(|b| self.layout_key(&b.monitor)).unwrap_or_else(|| "layout".into());
+        let key = self.edit_bar.checked_sub(1).and_then(|n| self.bars.get(n)).and_then(|b| self.layout_key(&b.screen_name)).unwrap_or_else(|| "layout".into());
         if let Err(e) = self.host.db().kv_set(&key, &json) {
             eprintln!("lucent-obsidian: layout: {e}");
         }
         if key == "layout" {
-            for k in self.bars.iter().filter_map(|b| self.layout_key(&b.monitor)) {
+            for k in self.bars.iter().filter_map(|b| self.layout_key(&b.screen_name)) {
                 let Some(j) = self.host.db().kv_get(&k) else { continue };
                 let mut own = widgets::layout(Some(&j), &[]);
                 follow_layout(&mut own, &stored, items);
@@ -4224,7 +4233,7 @@ impl App {
                 p.set_items(stored);
             }
         }
-        let layouts: Vec<Vec<widgets::Item>> = self.bars.iter().map(|b| self.layout_of(&b.monitor)).collect();
+        let layouts: Vec<Vec<widgets::Item>> = self.bars.iter().map(|b| self.layout_of(&b.screen_name)).collect();
         for (bar, l) in self.bars.iter_mut().zip(layouts) {
             bar.dock.reload_layout(l);
             if let [one] = added.as_slice() {
@@ -4759,7 +4768,7 @@ impl ApplicationHandler<UserEvent> for App {
                         self.edit_bar = 0;
                         self.layout = shared_layout;
                         self.apply_settings(event_loop, new_settings, false);
-                        let layouts: Vec<Vec<widgets::Item>> = self.bars.iter().map(|b| self.layout_of(&b.monitor)).collect();
+                        let layouts: Vec<Vec<widgets::Item>> = self.bars.iter().map(|b| self.layout_of(&b.screen_name)).collect();
                         for (bar, l) in self.bars.iter_mut().zip(layouts) {
                             bar.dock.reload_layout(l);
                             bar.sync_capture();

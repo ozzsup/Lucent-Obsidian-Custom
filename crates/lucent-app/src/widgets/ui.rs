@@ -535,20 +535,23 @@ impl<'a> Ui<'a> {
         }
     }
 
-    /// A tray icon: a picture the app drew (`data:`) keeps its own pixels, one read from a program fills `r`.
+    /// Raster and executable tray icons share one physical slot. Preserve
+    /// exact native mips at 1:1, use the normal icon sampler for resampling.
     pub fn tray_icon(&mut self, key: &str, r: [f32; 4]) -> bool {
         if key.is_empty() {
             return false;
         }
+        let r = crate::ui::icons::tray_icon_rect(r, self.p.s);
         if !key.starts_with("data:") {
             self.app_icon(key, r);
             return true;
         }
         let Some(edge) = crate::ui::icons::png_max_edge(key) else { return false };
-        let r = crate::ui::icons::native_icon_rect(r, edge, self.p.s);
+        let native = (r[2] * self.p.s).round() as u32 == edge;
         self.icons.push(key.to_string());
         if let Some(layer) = self.cx.icons.peek(key) {
-            self.quad(Quad::new(r[0], r[1], r[2], r[3], [0.0; 4]).native_icon(layer));
+            let q = Quad::new(r[0], r[1], r[2], r[3], [0.0; 4]);
+            self.quad(if native { q.native_icon(layer) } else { q.icon(layer) });
         }
         true
     }

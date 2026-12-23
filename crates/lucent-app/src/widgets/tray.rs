@@ -310,7 +310,7 @@ impl DockWidget for Tray {
     fn flyout_width(&self, cx: &Cx) -> Option<f32> {
         let pref = cx.settings.tray_icon_size.as_str();
         let u = unit_for(&cx.size, pref);
-        Some((grid_w_for(&cx.size, pref) + 2.0 * 16.0 * u + 24.0 * u).round())
+        Some((grid_w_for(&cx.size, pref) + 2.0 * 10.0 * u + 24.0 * u).round())
     }
 
     fn opened(&mut self, _acts: &mut Vec<Act>) {
@@ -319,7 +319,7 @@ impl DockWidget for Tray {
 
     fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
         let cx = ui.cx;
-        let (text_c, muted_c, hover_c) = (cx.theme.text, cx.theme.muted, cx.theme.card_hover);
+        let (text_c, muted_c) = (cx.theme.text, cx.theme.muted);
         let tray = cx.data.get("tray");
         let icons: Vec<&Value> = icons(cx.data).collect();
         let mut y = r[1].round();
@@ -329,31 +329,36 @@ impl DockWidget for Tray {
             ui.label(cx.t(if tray.is_null() { "tray.loading" } else { "tray.none" }), cx.size.small, 400, r[0], r[2], (y + 10.0 * u).round(), Align::Center, muted_c);
             y += (24.0 * u).round();
         }
-        // The header: the hovered app's name, nothing otherwise (the icons say what the card is). Inside the card, so never cut off.
-        // Keep a constant font size and whole-pixel vertical centre across hover states so the name never jitters 1 px.
-        let head = head_h(u);
-        let pill_h = (((head - 8.0) / 2.0).round() * 2.0).max(16.0);
-        let head_cy = (y + head / 2.0 - 2.0).round();
-        let hovered_name = icons.iter().enumerate().find_map(|(i, icon)| {
-            let b = grid_cell(&cx.size, pref, cx.rtl, r, i);
-            ui.hovered(b).then(|| text(icon, "name").to_string())
-        });
+        // A stable title and count occupy the same row as the live app name.
         if !icons.is_empty() {
-            if let Some(name) = hovered_name.filter(|n| !n.is_empty()) {
-                let size = cx.size.small;
-                let w = (ui.measure(&name, size, 600) + 24.0).min(r[2]);
-                let x = (r[0] + (r[2] - w) / 2.0).round();
-                ui.quad(Quad::new(x, head_cy - pill_h / 2.0, w, pill_h, with_alpha(text_c, 0.08)).radius(pill_h / 2.0).border(1.0, with_alpha(text_c, 0.10)));
-                ui.label(&name, size, 600, x + 12.0, w - 24.0, head_cy, Align::Center, text_c);
-            }
-            y = (y + head).round();
+            let head = head_h(u);
+            let cy = (y + head / 2.0 - 3.0).round();
+            let title = icons.iter().enumerate().find_map(|(i, icon)| {
+                let b = grid_cell(&cx.size, pref, cx.rtl, r, i);
+                ui.hovered(b).then(|| text(icon, "name")).filter(|n| !n.is_empty())
+            }).unwrap_or_else(|| cx.t("widget.hidden-tray.name"));
+            let count = icons.len().to_string();
+            let x = grid_cell(&cx.size, pref, false, r, 0)[0];
+            let w = COLUMNS as f32 * (cell_px + gap_px) - gap_px;
+            let h = (16.0 * u).round().clamp(16.0, 21.0);
+            let font = (cx.size.small + 1.0).clamp(12.0, 15.0);
+            let badge = (ui.measure(&count, font - 1.0, 600) + 12.0).ceil().max(h);
+            let end = if cx.rtl { x } else { x + w - badge };
+            let start = if cx.rtl { x + badge + 8.0 } else { x };
+            ui.label(title, font, 600, start, w - badge - 8.0, cy, Align::Start, text_c);
+            ui.quad(Quad::new(end, cy - h * 0.5, badge, h, with_alpha(text_c, 0.095)).radius(h * 0.5));
+            ui.label(&count, font - 1.0, 600, end, badge, cy, Align::Center, text_c);
+            y += head;
         }
         for (i, icon) in icons.iter().enumerate() {
             let b = grid_cell(&cx.size, pref, cx.rtl, r, i);
             let id = text(icon, "id").to_string();
-            if ui.hovered(b) {
-                ui.quad(Quad::new(b[0] - pad_px, b[1] - pad_px, b[2] + 2.0 * pad_px, b[3] + 2.0 * pad_px, hover_c).radius(8.0 * u));
-            }
+            let hot = ui.hovered(b);
+            let pad = ((gap_px - 4.0) * 0.5).max(0.0).floor();
+            let tile = cell_px + 2.0 * pad;
+            let fill = with_alpha(text_c, if hot { 0.17 } else { 0.048 });
+            let edge = with_alpha(text_c, if hot { 0.22 } else { 0.065 });
+            ui.quad(Quad::new(b[0] - pad, b[1] - pad, tile, tile, fill).radius(tile * 0.29).border(1.0, edge));
             let inner = [b[0] + pad_px, b[1] + pad_px, icon_px, icon_px];
             draw_icon(ui, icon, inner);
             if ui.clicked(b) {
