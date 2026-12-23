@@ -30,12 +30,17 @@ fn game_here(fg: Option<&ForegroundInfo>, monitor: RECT) -> bool {
     fg.is_some_and(|f| f.game && !f.own_process && f.monitor == monitor)
 }
 
+fn can_transfer(dock: &Dock, secondary_shown: bool, game: bool, animating: bool) -> bool {
+    dock.primary && !dock.shown && secondary_shown && !game && !animating
+}
+
 fn allow_edge(reveal: bool, only_max: bool, elsewhere: bool, fullscreen: bool, game: bool) -> bool {
     !game && (only_max || (reveal && (elsewhere || fullscreen)))
 }
 
 const FULLSCREEN_POLL: Duration = Duration::from_millis(150);
 const EDGE_POLL: Duration = Duration::from_millis(16);
+const TRANSFER_DWELL: Duration = Duration::from_millis(32);
 const EXIT_GRACE: Duration = Duration::from_millis(145);
 const MONITOR_POLL: Duration = Duration::from_millis(500);
 /// Cursor polls stay fast within this many physical px of a dock (as the Tauri watcher's `POLL_NEAR_PX`).
@@ -70,6 +75,7 @@ pub enum Event {
 /// What the watcher knows of one dock (screen physical px), kept current by the event loop.
 #[derive(Debug, Clone, Default)]
 pub struct Dock {
+    pub primary: bool,
     pub monitor: RECT,
     pub window: RECT,
     /// The capsule, an open menu, the preview card: what counts as "near the dock".
@@ -95,6 +101,13 @@ pub struct Dock {
 
 impl Dock {
     fn touches_reveal_edge(&self, cursor: POINT, edge: DockEdge) -> bool {
+        // The entire bottom of the primary display remains a target even
+        // while its hidden window still has an old or compact client rect.
+        if self.primary && edge == DockEdge::Bottom {
+            let m = self.monitor;
+            let depth = (8.0 * self.scale.max(1.0)).round() as i32;
+            return (m.left..m.right).contains(&cursor.x) && (m.bottom - depth..m.bottom).contains(&cursor.y);
+        }
         let span = if edge.vertical() { (self.window.top, self.window.bottom) } else { (self.window.left, self.window.right) };
         at_reveal_edge(cursor, self.monitor, span, edge)
     }
@@ -104,6 +117,9 @@ impl Dock {
 struct State {
     generation: u64,
     docks: Vec<Dock>,
+    /// Latch a displacement even if the primary was shown and hidden
+    /// between two cursor samples, or the topology is resynced meanwhile.
+    dismissed_primary: Option<isize>,
     auto_hide: bool,
     hide_on_fullscreen: bool,
     hide_on_maximized: bool,
@@ -162,6 +178,18 @@ impl Watch {
         }
     }
 
+    pub fn set_shown(&self, index: usize, shown: bool) {
+        let mut s = self.state.lock();
+        let Some(d) = s.docks.get_mut(index) else { return };
+        let displaced = d.primary && d.shown && !shown;
+        d.shown = shown;
+        if displaced {
+            s.dismissed_primary = Some(d.hwnd);
+            drop(s);
+            self.poke();
+        }
+    }
+
     /// Foreground changed: check now.
     pub fn poke(&self) {
         let _ = self.poke.send(());
@@ -192,6 +220,9 @@ struct PerDock {
     hold_hwnd: isize,
     unmax_since: Option<Instant>,
     auto: AutoHide,
+    /// A new contact is a request even when this display was already eligible
+    /// but a menu on the other display owned the single visible dock.
+    edge_request: bool,
     /// Shown over a fullscreen app by the edge (`fullscreen_reveal`).
     peek: bool,
     left_at: Option<Instant>,
@@ -233,6 +264,15 @@ impl PerDock {
         keep
     }
 
+    /// The other monitor can open Search during the exit grace interval.
+    /// Drop the stale hover so a quick return is a fresh edge contact.
+    fn release_peek(&mut self) {
+        self.peek = false;
+        self.edge_request = false;
+        self.left_at = None;
+        self.dwell.reset();
+    }
+
     /// Keep a short bridge between the activation edge and the floating pill.
     /// This also covers the interval before the first hit rectangles arrive.
     fn edge_peek(&mut self, d: &Dock, edge: DockEdge, c: POINT, pressed: bool, now: Instant, wait: Duration) -> bool {
@@ -249,6 +289,7 @@ impl PerDock {
             }
         } else if self.dwell.step_for(at_edge && !self.landed, pressed, c, now, wait) {
             self.peek = true;
+            self.edge_request = true;
             self.left_at = None;
             self.dwell.reset();
         }
@@ -257,11 +298,11 @@ impl PerDock {
 
     fn visibility_event(&mut self, index: usize, state: bool) -> Option<Event> {
         let old = self.full.replace(state);
-        if old == Some(state) { return None; }
-        if old == Some(true) && !state && self.peek {
+        let request = std::mem::take(&mut self.edge_request);
+        if !state && self.peek && (request || old == Some(true)) {
             return Some(Event::EdgeReveal(index, self.hwnd));
         }
-        Some(Event::Fullscreen(index, self.hwnd, state))
+        (old != Some(state)).then_some(Event::Fullscreen(index, self.hwnd, state))
     }
 }
 
@@ -471,7 +512,11 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                 generation = s.generation;
                 reconcile_docks(&mut per, &s.docks);
             }
+            let dismissed = s.dismissed_primary.take();
             for (d, st) in s.docks.iter_mut().zip(per.iter_mut()) {
+                if d.primary && !d.shown && dismissed == Some(d.hwnd) {
+                    st.release_peek();
+                }
                 if std::mem::take(&mut d.revealed) {
                     st.auto = AutoHide::default();
                 }
@@ -501,6 +546,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                 return;
             }
         }
+        let secondary_shown = docks.iter().skip(1).any(|d| d.shown);
         for (i, (d, st)) in docks.iter().zip(per.iter_mut()).enumerate() {
             let edge = d.edge.unwrap_or(edge);
             // What hides the bar is the window in front; what keeps it stretched may sit behind it.
@@ -582,7 +628,11 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             } else {
                 st.cover = 0;
             }
-            let block_game = local_game || game_front || behind == Some(true) || (covered_elsewhere && st.cover_game);
+            let held_game = st.cover_game && (covered_elsewhere || (full && !rule && (away || !real)));
+            let block_game = local_game || game_front || behind == Some(true) || held_game;
+            // A transfer is independent of the current foreground HWND. This
+            // also works while a secondary flyout owns focus or a hide settles.
+            let transfer = can_transfer(d, secondary_shown, block_game, genie);
             // Start transfers focus to its search field. The fullscreen hold
             // still covers the screen, but the foreground flags just went away.
             // Keep the existing peek through that handoff, even before the
@@ -590,10 +640,10 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             let handoff = st.peek && !real && !block_game;
             if keep {
                 full = false;
-            } else if handoff || (full && allow_edge(reveal, only_max, covered_elsewhere, fullscreen, block_game)) {
+            } else if transfer || handoff || (full && allow_edge(reveal, only_max, covered_elsewhere, fullscreen, block_game)) {
                 edge_eligible = true;
                 if let Some(c) = cursor {
-                    let wait = if only_max { MAXIMIZED_DWELL } else { FULLSCREEN_DWELL };
+                    let wait = if transfer { TRANSFER_DWELL } else if only_max { MAXIMIZED_DWELL } else { FULLSCREEN_DWELL };
                     let at_edge = d.touches_reveal_edge(c, edge);
                     fast |= st.edge_peek(d, edge, c, at_edge && buttons_down(), now, wait);
                     edge_pending |= at_edge && !st.peek && !st.landed;
@@ -602,9 +652,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                 }
                 full &= !st.peek;
             } else {
-                st.peek = false;
-                st.left_at = None;
-                st.dwell.reset();
+                st.release_peek();
             }
             // Never behind a fullscreen app: only a dock on screen is put back over the taskbar.
             if d.shown && !full && d.hwnd != 0 && crate::overlay::keep_above_taskbar(windows::Win32::Foundation::HWND(d.hwnd as *mut _), d.window) {
@@ -691,7 +739,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                     if Instant::now() >= deadline { break; }
                     if let Some((x, y)) = crate::overlay::cursor() {
                         if docks.iter().zip(&per).any(|(d, st)| {
-                            st.full == Some(true) && d.touches_reveal_edge(POINT { x, y }, d.edge.unwrap_or(edge))
+                            (st.full == Some(true) || (d.primary && secondary_shown)) && d.touches_reveal_edge(POINT { x, y }, d.edge.unwrap_or(edge))
                         }) { break; }
                     }
                 }
@@ -743,6 +791,64 @@ mod tests {
             assert!(!allow_edge(true, max, away, full, true));
             assert!(allow_edge(true, max, away, full, false));
         }
+    }
+
+    #[test]
+    fn primary_bottom_reclaims_once_from_a_secondary_even_without_a_fullscreen_change() {
+        let monitor = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let mut d = Dock { primary: true, monitor, window: RECT { left: 400, right: 2100, ..monitor }, hwnd: 91, scale: 1.0, ..Dock::default() };
+        assert!(can_transfer(&d, true, false, false));
+        assert!(!can_transfer(&d, true, true, false));
+        assert!(!can_transfer(&d, true, false, true));
+        assert!(!can_transfer(&d, false, false, false));
+        for (x, y) in [(0, 1432), (1280, 1439), (2559, 1435)] {
+            assert!(d.touches_reveal_edge(POINT { x, y }, DockEdge::Bottom));
+        }
+        for (x, y) in [(-1, 1439), (2560, 1439), (10, 1440), (600, 1431)] {
+            assert!(!d.touches_reveal_edge(POINT { x, y }, DockEdge::Bottom));
+        }
+        d.rects.push(RECT { left: 400, top: 1365, right: 2100, bottom: 1430 });
+        for was_covered in [false, true] {
+            let mut st = PerDock { hwnd: 91, full: Some(was_covered), ..PerDock::default() };
+            let now = Instant::now();
+            let at = POINT { x: 1280, y: 1434 };
+            for (ms, pressed) in [(0, true), (50, true), (60, false), (76, false)] {
+                st.edge_peek(&d, DockEdge::Bottom, at, pressed, now + Duration::from_millis(ms), TRANSFER_DWELL);
+                assert!(!st.peek);
+            }
+            st.edge_peek(&d, DockEdge::Bottom, at, false, now + Duration::from_millis(92), TRANSFER_DWELL);
+            assert_eq!(st.visibility_event(0, false), Some(Event::EdgeReveal(0, 91)));
+            st.edge_peek(&d, DockEdge::Bottom, POINT { x: 1280, y: 1395 }, false, now + Duration::from_millis(370), FULLSCREEN_DWELL);
+            assert!(st.peek);
+            assert_eq!(st.visibility_event(0, false), None);
+        }
+        d.shown = true;
+        assert!(!can_transfer(&d, true, false, false));
+        d.shown = false;
+        d.primary = false;
+        assert!(!can_transfer(&d, true, false, false));
+    }
+
+    #[test]
+    fn search_on_secondary_rearms_primary_inside_exit_grace() {
+        let monitor = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let d = Dock { primary: true, monitor, window: monitor, hwnd: 91, shown: true, ..Dock::default() };
+        let (tx, rx) = mpsc::channel();
+        let watch = Watch { state: Arc::new(Mutex::new(State { docks: vec![d.clone()], ..State::default() })), poke: tx };
+        let now = Instant::now();
+        let mut st = PerDock { hwnd: 91, full: Some(false), peek: true, left_at: Some(now), ..PerDock::default() };
+        watch.set_shown(0, false);
+        assert!(rx.try_recv().is_ok());
+        let mut state = watch.state.lock();
+        assert_eq!(state.dismissed_primary.take(), Some(91));
+        let hidden = &state.docks[0];
+        assert!(!hidden.shown);
+        st.release_peek();
+        for ms in [10, 50] {
+            st.edge_peek(hidden, DockEdge::Bottom, POINT { x: 700, y: 1439 }, false, now + Duration::from_millis(ms), TRANSFER_DWELL);
+        }
+        assert_eq!(st.visibility_event(0, false), Some(Event::EdgeReveal(0, 91)));
+        assert_eq!(st.visibility_event(0, false), None);
     }
 
     #[test]

@@ -896,6 +896,8 @@ struct Bar {
     shown: bool,
     /// Do not select a new monitor before its first visibility decision.
     watch_ready: bool,
+    /// One-shot pointer request, consumed after all monitor events in a batch.
+    edge_request: bool,
     /// Hidden behind a fullscreen app on its monitor / slid away by auto-hide.
     full: bool,
     auto_hidden: bool,
@@ -2147,6 +2149,7 @@ impl App {
             last_frame: None,
             shown: false,
             watch_ready: false,
+            edge_request: false,
             // Rebuilt while a game is in front (it switched resolution): born hidden, never flashed over it.
             full: self.settings.hide_on_fullscreen && watch::fullscreen_in_front(full),
             auto_hidden: false,
@@ -2793,7 +2796,8 @@ impl App {
     /// Consume the batch of watch events first, then hide before showing, even
     /// when the primary monitor wins back the dock from a higher index.
     fn sync_dock_visibility(&mut self) {
-        let winner = select_dock(self.bars.iter().map(|bar| {
+        let primary_edge = self.bars.first_mut().is_some_and(|b| std::mem::take(&mut b.edge_request));
+        let winner = select_dock(primary_edge, self.bars.iter().map(|bar| {
             let interacting = bar.dock.win_target_open() || bar.dock.search_open()
                 || (bar.shown && bar.dock.holds_pointer())
                 || (self.tray_preview && bar.dock.widgets.open_widget_id() == Some("hidden-tray"));
@@ -2807,7 +2811,7 @@ impl App {
             bar.renderer.retire_frame();
             bar.hide();
             bar.sync_hit(i, &self.watch);
-            self.watch.update(i, |d| d.shown = false);
+            self.watch.set_shown(i, false);
             changed = true;
         }
         if let Some(i) = winner {
@@ -2816,7 +2820,7 @@ impl App {
                 bar.last_frame = None;
                 bar.show();
                 bar.sync_hit(i, &self.watch);
-                self.watch.update(i, |d| d.shown = true);
+                self.watch.set_shown(i, true);
                 changed = true;
             }
         }
@@ -2830,6 +2834,7 @@ impl App {
             watch::Event::EdgeReveal(i, hwnd) => {
                 let Some(bar) = self.bars.get_mut(i).filter(|b| b.hwnd.0 as isize == hwnd) else { return };
                 bar.watch_ready = true;
+                bar.edge_request = i == 0;
                 bar.full = false;
                 bar.auto_hidden = false;
                 if !bar.shown {
@@ -3063,7 +3068,7 @@ impl App {
 
     /// The docks, auto-hide and fullscreen rules for the watcher.
     fn sync_watch(&self) {
-        let docks = self.bars.iter().map(|b| watch::Dock { monitor: b.monitor_rect, window: b.window_rect, rects: Vec::new(), scale: b.scale, hold: b.dock.holds(), revealed: false, shown: b.shown, hwnd: b.hwnd.0 as isize, edge: Some(DockEdge::parse(&b.dock.settings.position)), full: b.full, auto_hidden: b.auto_hidden || b.dock.slid_away() }).collect();
+        let docks = self.bars.iter().map(|b| watch::Dock { primary: b.main(), monitor: b.monitor_rect, window: b.window_rect, rects: Vec::new(), scale: b.scale, hold: b.dock.holds(), revealed: false, shown: b.shown, hwnd: b.hwnd.0 as isize, edge: Some(DockEdge::parse(&b.dock.settings.position)), full: b.full, auto_hidden: b.auto_hidden || b.dock.slid_away() }).collect();
         let s = &self.settings;
         // Kept on the other screens, the covered one's bar is still a rest at the edge away.
         let keep_others = s.keep_other_screens;
@@ -6039,7 +6044,7 @@ mod tests {
         let ready = (true, false);
         let covered = (false, false);
         let menu = (true, true);
-        let pick = |states: [_; 2]| select_dock(states.into_iter());
+        let pick = |states: [_; 2]| select_dock(false, states.into_iter());
         assert_eq!(pick([ready, ready]), Some(0));
         assert_eq!(pick([ready, covered]), Some(0));
         assert_eq!(pick([covered, ready]), Some(1));
@@ -6047,9 +6052,14 @@ mod tests {
         assert_eq!(pick([ready, menu]), Some(1));
         assert_eq!(pick([ready, (false, true)]), Some(0));
         assert_eq!(pick([menu, menu]), Some(0));
-        assert_eq!(select_dock([ready].into_iter()), Some(0));
-        assert_eq!(select_dock([covered, ready, ready].into_iter()), Some(1));
-        assert_eq!(select_dock(std::iter::empty()), None);
+        assert_eq!(select_dock(false, [ready].into_iter()), Some(0));
+        assert_eq!(select_dock(false, [covered, ready, ready].into_iter()), Some(1));
+        assert_eq!(select_dock(false, std::iter::empty()), None);
+        // Edge request wins over secondary Start, but never overrides a
+        // game/fullscreen hide received in the same event batch.
+        assert_eq!(select_dock(true, [ready, menu].into_iter()), Some(0));
+        assert_eq!(select_dock(true, [covered, menu].into_iter()), Some(1));
+        assert_eq!(select_dock(true, [covered, covered].into_iter()), None);
     }
 
     #[test]
@@ -6093,13 +6103,13 @@ mod tests {
     }
 }
 
-/// Monitors arrive primary first. A menu or active drag may finish on the
-/// display where it started, then the primary has priority again.
-fn select_dock(states: impl Iterator<Item = (bool, bool)>) -> Option<usize> {
+/// A deliberate primary edge contact takes precedence over a menu on a
+/// secondary. A held mouse button prevents the contact in the watcher.
+fn select_dock(primary_edge: bool, states: impl Iterator<Item = (bool, bool)>) -> Option<usize> {
     let mut first = None;
     for (i, (eligible, interacting)) in states.enumerate() {
         if !eligible { continue; }
-        if interacting { return Some(i); }
+        if interacting || (i == 0 && primary_edge) { return Some(i); }
         first.get_or_insert(i);
     }
     first
