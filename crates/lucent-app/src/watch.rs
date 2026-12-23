@@ -88,6 +88,9 @@ pub struct Dock {
     /// hidden for good (no Reveal is sent for a dock the watcher believes visible), e.g. after a resolution change.
     pub full: bool,
     pub auto_hidden: bool,
+    /// Selected by the UI thread. Other displays stay eligible for fallback,
+    /// but are not missing windows that the edge should try to repair.
+    pub shown: bool,
 }
 
 impl Dock {
@@ -604,7 +607,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                 st.dwell.reset();
             }
             // Never behind a fullscreen app: only a dock on screen is put back over the taskbar.
-            if !full && d.hwnd != 0 && crate::overlay::keep_above_taskbar(windows::Win32::Foundation::HWND(d.hwnd as *mut _), d.window) {
+            if d.shown && !full && d.hwnd != 0 && crate::overlay::keep_above_taskbar(windows::Win32::Foundation::HWND(d.hwnd as *mut _), d.window) {
                 eprintln!("lucent-obsidian: dock {i} put back over the Windows taskbar");
             }
             if maximized != st.maximized {
@@ -623,7 +626,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             }
             // The rules say shown, yet its window is hidden (a theme switch, another program) and no change is left to
             // announce: the pointer at the edge brings it back.
-            let lost = !full && !st.auto.is_hidden() && d.hwnd != 0 && cursor.is_some_and(|c| d.touches_reveal_edge(c, edge)) && !crate::overlay::is_visible(HWND(d.hwnd as *mut _));
+            let lost = d.shown && !full && !st.auto.is_hidden() && d.hwnd != 0 && cursor.is_some_and(|c| d.touches_reveal_edge(c, edge)) && !crate::overlay::is_visible(HWND(d.hwnd as *mut _));
             if lost && !send(Event::AutoHide(i, AutoHideEffect::Reveal)) {
                 return;
             }

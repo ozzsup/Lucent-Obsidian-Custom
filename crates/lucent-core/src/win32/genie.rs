@@ -476,7 +476,11 @@ pub fn restore(hwnd: HWND, icon: RECT, focus: fn(HWND)) {
             // The landed funnel is the window's picture where it returns: it stays up while the window
             // is restored (or made visible again) under it, until the app has presented, then fades.
             LANDING.store(h.0 as isize, Ordering::SeqCst);
-            restore_window(h);
+            // The uncached snapshot already restored the app under alpha zero.
+            // Only a cached snapshot still needs a restore when it lands.
+            if unseen.is_none() {
+                restore_window(h);
+            }
             drop(unseen);
             focus(h);
             funnel.hold_and_fade(HOLD, FADE);

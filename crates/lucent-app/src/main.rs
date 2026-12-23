@@ -894,6 +894,8 @@ struct Bar {
     last_frame: Option<Instant>,
     /// ShowWindow done (a hidden window's swapchain only ever reports Occluded).
     shown: bool,
+    /// Do not select a new monitor before its first visibility decision.
+    watch_ready: bool,
     /// Hidden behind a fullscreen app on its monitor / slid away by auto-hide.
     full: bool,
     auto_hidden: bool,
@@ -945,8 +947,12 @@ impl Bar {
         self.body == Body::Live
     }
 
+    fn eligible(&self) -> bool {
+        self.watch_ready && (!self.full || self.peek) && !self.auto_hidden
+    }
+
     fn visible(&self) -> bool {
-        (!self.full || self.peek) && !self.auto_hidden
+        self.shown && self.eligible()
     }
 
     fn redraw(&self) {
@@ -1412,7 +1418,7 @@ impl Bar {
             // The menu opened over a fullscreen app closed: back behind it.
             self.peek = false;
             if self.full {
-                self.hide();
+                // The event loop hands visibility back to the next eligible display.
                 return true;
             }
         }
@@ -2140,6 +2146,7 @@ impl App {
             ink: -1.0,
             last_frame: None,
             shown: false,
+            watch_ready: false,
             // Rebuilt while a game is in front (it switched resolution): born hidden, never flashed over it.
             full: self.settings.hide_on_fullscreen && watch::fullscreen_in_front(full),
             auto_hidden: false,
@@ -2399,7 +2406,6 @@ impl App {
             bar.auto_hidden = false;
             bar.dock.set_hidden(false);
             bar.peek = bar.full;
-            bar.show();
             bar.sync_hit(0, &self.watch);
             // Else it still believes the bar slid away, and never hides it again.
             self.watch.update(0, |d| d.revealed = true);
@@ -2444,7 +2450,6 @@ impl App {
             bar.auto_hidden = false;
             bar.dock.set_hidden(false);
             bar.peek = bar.full;
-            bar.show();
             bar.sync_hit(idx, &self.watch);
             self.watch.update(idx, |d| d.revealed = true);
             bar.redraw();
@@ -2552,14 +2557,16 @@ impl App {
         t.set_bands(bands);
     }
 
-    /// The genie's targets: every listed window -> its app icon on the dock of the window's monitor (else the primary
-    /// dock). Sent only when it changed.
+    /// Only the visible dock is a valid animation target. With no visible dock,
+    /// retain monitor-local targets for a title bar minimize behind a full app.
     fn sync_icon_rects(&mut self) {
         let mut map: HashMap<i64, (usize, RECT)> = HashMap::new();
+        let active = self.bars.iter().position(|b| b.shown);
         for (bi, bar) in self.bars.iter().enumerate() {
+            if active.is_some_and(|i| i != bi) { continue; }
             for (hwnd, r) in bar.dock.window_icons() {
                 let rect = Bar::rect_of(bar.to_screen(r));
-                let here = bi == 0 || monitor_rect_of(HWND(hwnd as isize as *mut core::ffi::c_void)) == Some(bar.monitor_rect);
+                let here = active.is_some() || bi == 0 || monitor_rect_of(HWND(hwnd as isize as *mut core::ffi::c_void)) == Some(bar.monitor_rect);
                 if here {
                     map.insert(hwnd, (bi, rect));
                 }
@@ -2782,30 +2789,63 @@ impl App {
         }
     }
 
+    /// Keep monitor-local hide/peek state separate from which HWND is shown.
+    /// Consume the batch of watch events first, then hide before showing, even
+    /// when the primary monitor wins back the dock from a higher index.
+    fn sync_dock_visibility(&mut self) {
+        let winner = select_dock(self.bars.iter().map(|bar| {
+            let interacting = bar.dock.win_target_open() || bar.dock.search_open()
+                || (bar.shown && bar.dock.holds_pointer())
+                || (self.tray_preview && bar.dock.widgets.open_widget_id() == Some("hidden-tray"));
+            (bar.eligible(), interacting)
+        }));
+        let mut changed = false;
+        for (i, bar) in self.bars.iter_mut().enumerate() {
+            if !bar.shown || Some(i) == winner { continue; }
+            bar.dock.dismiss();
+            bar.peek = false;
+            bar.renderer.retire_frame();
+            bar.hide();
+            bar.sync_hit(i, &self.watch);
+            self.watch.update(i, |d| d.shown = false);
+            changed = true;
+        }
+        if let Some(i) = winner {
+            let bar = &mut self.bars[i];
+            if !bar.shown {
+                bar.last_frame = None;
+                bar.show();
+                bar.sync_hit(i, &self.watch);
+                self.watch.update(i, |d| d.shown = true);
+                changed = true;
+            }
+        }
+        if changed {
+            self.sync_icon_rects();
+        }
+    }
+
     fn on_watch(&mut self, event: watch::Event, event_loop: &ActiveEventLoop) {
         match event {
             watch::Event::EdgeReveal(i, hwnd) => {
                 let Some(bar) = self.bars.get_mut(i).filter(|b| b.hwnd.0 as isize == hwnd) else { return };
+                bar.watch_ready = true;
                 bar.full = false;
                 bar.auto_hidden = false;
                 if !bar.shown {
-                    bar.last_frame = None;
                     bar.dock.begin_edge_reveal(motion::reduced());
                 }
-                bar.show();
                 set_overlays_hidden(self.bars.iter().any(|b| b.full));
                 if let Some(is) = &mut self.island { is.sync_visible(); }
             }
             watch::Event::Fullscreen(i, hwnd, full) => {
                 let Some(bar) = self.bars.get_mut(i).filter(|b| b.hwnd.0 as isize == hwnd) else { return };
+                bar.watch_ready = true;
                 bar.full = full;
                 if full {
                     bar.dock.dismiss();
-                    if bar.shown { bar.renderer.retire_frame(); }
-                    bar.hide();
+                    bar.peek = false;
                     bar.dock.begin_edge_reveal(true);
-                } else if !bar.auto_hidden {
-                    bar.show();
                 }
                 // The title-bar genie is refused behind a fullscreen app.
                 set_overlays_hidden(self.bars.iter().any(|b| b.full));
@@ -2823,17 +2863,12 @@ impl App {
                 let Some(bar) = self.bars.get_mut(i) else { return };
                 match effect {
                     AutoHideEffect::StartHide => bar.dock.set_hidden(true),
-                    AutoHideEffect::FinishHide => {
-                        bar.auto_hidden = true;
-                        bar.hide();
-                    }
+                    AutoHideEffect::FinishHide => bar.auto_hidden = true,
                     AutoHideEffect::Reveal => {
                         bar.auto_hidden = false;
                         bar.dock.set_hidden(false);
-                        if !bar.full {
-                            if bar.frame_size == (0, 0) {
-                                bar.upload_flat();
-                            }
+                        // External hide recovery is only for the already chosen HWND.
+                        if bar.visible() && !overlay::is_visible(bar.hwnd) {
                             bar.show();
                         }
                     }
@@ -3028,7 +3063,7 @@ impl App {
 
     /// The docks, auto-hide and fullscreen rules for the watcher.
     fn sync_watch(&self) {
-        let docks = self.bars.iter().map(|b| watch::Dock { monitor: b.monitor_rect, window: b.window_rect, rects: Vec::new(), scale: b.scale, hold: b.dock.holds(), revealed: false, hwnd: b.hwnd.0 as isize, edge: Some(DockEdge::parse(&b.dock.settings.position)), full: b.full, auto_hidden: b.auto_hidden || b.dock.slid_away() }).collect();
+        let docks = self.bars.iter().map(|b| watch::Dock { monitor: b.monitor_rect, window: b.window_rect, rects: Vec::new(), scale: b.scale, hold: b.dock.holds(), revealed: false, shown: b.shown, hwnd: b.hwnd.0 as isize, edge: Some(DockEdge::parse(&b.dock.settings.position)), full: b.full, auto_hidden: b.auto_hidden || b.dock.slid_away() }).collect();
         let s = &self.settings;
         // Kept on the other screens, the covered one's bar is still a rest at the edge away.
         let keep_others = s.keep_other_screens;
@@ -3604,7 +3639,7 @@ impl App {
         }
         for i in order {
             // Never over a fullscreen app or a game on that screen.
-            if self.bars[i].full {
+            if self.bars[i].full || !self.bars[i].watch_ready {
                 continue;
             }
             let (found, opened_now, acts) = self.bars[i].dock.widgets.ensure_widget_open("hidden-tray");
@@ -3620,10 +3655,9 @@ impl App {
             if bar.auto_hidden {
                 bar.auto_hidden = false;
                 bar.dock.set_hidden(false);
-                bar.show();
             }
             if opened_now || !was_preview {
-                overlay::show_no_activate(bar.hwnd);
+                if bar.visible() { overlay::show_no_activate(bar.hwnd); }
                 bar.sync_hit(i, &self.watch);
                 bar.redraw();
                 self.sync_demand();
@@ -4007,12 +4041,6 @@ impl App {
                     for bar in self.bars.iter_mut().filter(|b| b.auto_hidden) {
                         bar.auto_hidden = false;
                         bar.dock.set_hidden(false);
-                        if !bar.full {
-                            if bar.frame_size == (0, 0) {
-                                bar.upload_flat();
-                            }
-                            bar.show();
-                        }
                     }
                 }
                 self.sync_watch();
@@ -4496,6 +4524,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Cursor(i, x, y) => {
                 let Some(bar) = self.bars.get_mut(i) else { return };
                 bar.cursor = (x, y);
+                if !bar.shown { return; }
                 let p = bar.cursor_local();
                 bar.dock.pointer_move(p);
                 if let Some(cmd) = bar.dock.tear_off() {
@@ -4534,7 +4563,7 @@ impl ApplicationHandler<UserEvent> for App {
                 });
                 let Some(bar) = self.bars.get_mut(i) else { return };
                 if (self.tray_preview || on_widgets) && bar.dock.widgets.open_widget_id() == Some("hidden-tray") && in_settings && !key_down(VK_ESCAPE.0) {
-                    overlay::show_no_activate(bar.hwnd);
+                    if bar.visible() { overlay::show_no_activate(bar.hwnd); }
                     return;
                 }
                 if self.tray_preview && bar.dock.widgets.open_widget_id() == Some("hidden-tray") {
@@ -5229,6 +5258,9 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if !event_loop.exiting() {
+            self.sync_dock_visibility();
+        }
         let now = Instant::now();
         if self.ambient_cover_due.is_some_and(|due| now >= due) {
             self.ambient_cover_due = None;
@@ -6003,6 +6035,24 @@ mod tests {
     }
 
     #[test]
+    fn single_dock_prioritizes_primary_and_falls_back_only_while_hidden() {
+        let ready = (true, false);
+        let covered = (false, false);
+        let menu = (true, true);
+        let pick = |states: [_; 2]| select_dock(states.into_iter());
+        assert_eq!(pick([ready, ready]), Some(0));
+        assert_eq!(pick([ready, covered]), Some(0));
+        assert_eq!(pick([covered, ready]), Some(1));
+        assert_eq!(pick([covered, covered]), None);
+        assert_eq!(pick([ready, menu]), Some(1));
+        assert_eq!(pick([ready, (false, true)]), Some(0));
+        assert_eq!(pick([menu, menu]), Some(0));
+        assert_eq!(select_dock([ready].into_iter()), Some(0));
+        assert_eq!(select_dock([covered, ready, ready].into_iter()), Some(1));
+        assert_eq!(select_dock(std::iter::empty()), None);
+    }
+
+    #[test]
     fn bar_index_for_point_picks_cursor_monitor_or_falls_back_to_primary() {
         let screens = [
             RECT { left: 0, top: 0, right: 2560, bottom: 1440 },
@@ -6041,6 +6091,18 @@ mod tests {
         assert_eq!(pick_media_bar("Spotify.exe", &apps, &bars, mon_of), Some(1));
         assert_eq!(pick_media_bar("", &apps, &bars, mon_of), None);
     }
+}
+
+/// Monitors arrive primary first. A menu or active drag may finish on the
+/// display where it started, then the primary has priority again.
+fn select_dock(states: impl Iterator<Item = (bool, bool)>) -> Option<usize> {
+    let mut first = None;
+    for (i, (eligible, interacting)) in states.enumerate() {
+        if !eligible { continue; }
+        if interacting { return Some(i); }
+        first.get_or_insert(i);
+    }
+    first
 }
 
 /// Bar index whose monitor rect contains `pt` (`[left, right) × [top, bottom)`), or 0 (primary).

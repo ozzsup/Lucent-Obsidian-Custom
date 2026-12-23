@@ -1663,6 +1663,11 @@ pub fn minimize_window(hwnd: HWND) {
 /// (the Alt+Tab path) is allowed and restores it.
 pub fn restore_window(hwnd: HWND) {
     unsafe {
+        // SW_RESTORE on a window that already returned maximized unmaximizes it.
+        // Another activation (or the animation snapshot) may have restored it first.
+        if !IsIconic(hwnd).as_bool() {
+            return;
+        }
         let _ = ShowWindow(hwnd, SW_RESTORE);
         if IsIconic(hwnd).as_bool() {
             SwitchToThisWindow(hwnd, true);
@@ -2229,6 +2234,43 @@ fn shell_exec(verb: &str, target: &str, args: Option<&str>, show: SHOW_WINDOW_CM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "uses a transparent disabled test window on an interactive Windows desktop"]
+    fn repeated_dock_restore_preserves_maximized_and_normal_placement() {
+        use windows::Win32::Foundation::{COLORREF, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetWindowRect, IsZoomed, LWA_ALPHA, SW_MINIMIZE, SW_SHOWMAXIMIZED,
+            SW_SHOWNOACTIVATE, SetLayeredWindowAttributes, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT, w!("STATIC"),
+                w!("Lucent restore test"), WS_OVERLAPPEDWINDOW | WS_DISABLED, 80, 90, 490, 310, None, None, None, None,
+            ).unwrap();
+            SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA).unwrap();
+            for maximized in [false, true] {
+                let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNOACTIVATE });
+                assert_eq!(IsZoomed(hwnd).as_bool(), maximized);
+                let mut before = RECT::default();
+                GetWindowRect(hwnd, &mut before).unwrap();
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                assert!(IsIconic(hwnd).as_bool());
+                // The uncached Genie path restores for its snapshot and then lands.
+                for phase in ["snapshot", "landing"] {
+                    restore_window(hwnd);
+                    assert!(!IsIconic(hwnd).as_bool());
+                    assert_eq!(IsZoomed(hwnd).as_bool(), maximized, "{phase}");
+                    let mut after = RECT::default();
+                    GetWindowRect(hwnd, &mut after).unwrap();
+                    assert_eq!(before, after, "{phase}");
+                }
+            }
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
 
     #[test]
     fn a_small_icon_in_a_big_framed_square_is_cut_out() {
