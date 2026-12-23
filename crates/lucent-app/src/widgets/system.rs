@@ -607,7 +607,9 @@ struct Lighting {
 }
 
 impl DockWidget for Lighting {
-    fn width(&mut self, _: &Cx, _: &mut dyn Measure, _: Span, _: &Size) -> f32 { 40.0 }
+    fn width(&mut self, _: &Cx, _: &mut dyn Measure, _: Span, size: &Size) -> f32 {
+        size.height - 2.0 * size.padding
+    }
 
     fn tile(&mut self, ui: &mut Ui, r: [f32; 4], _: Span) {
         use lucent_core::win32::pc_lighting;
@@ -622,12 +624,11 @@ impl DockWidget for Lighting {
                     self.night = mode;
                     self.pending = None;
                     self.checked = Some(Instant::now());
-                    let label = match mode {
-                        Some(true) => local(cx, "Night mode", "Ночной режим"),
-                        Some(false) => local(cx, "Day mode", "Дневной режим"),
-                        None => missing,
-                    };
-                    ui.act(Act::Toast(crate::toast::Toast::new("pc-lighting", "system", label, None)));
+                    // The registry acknowledges intent first. NightLighting owns the
+                    // single visible confirmation after the devices have answered.
+                    if mode.is_none() {
+                        ui.act(Act::Toast(crate::toast::Toast::new("pc-lighting", "system", missing, None)));
+                    }
                 }
             }
         } else if self.checked.is_none_or(|t| t.elapsed().as_secs() >= 1) {
@@ -647,17 +648,18 @@ impl DockWidget for Lighting {
         }
         let x = r[0] + r[2] * 0.5;
         let y = r[1] + r[3] * 0.5;
-        let (icon, mut color) = match self.night {
-            Some(true) => (glyph::MOON, PURPLE),
-            Some(false) => (glyph::SUN, AMBER),
-            None => (glyph::MOON, cx.theme.muted),
+        let dark_ink = cx.theme.text[0] + cx.theme.text[1] + cx.theme.text[2] < 1.5;
+        let (key, fallback, mut ink) = match self.night {
+            Some(false) => ("shift-sun", glyph::SUN, if dark_ink { [0.63, 0.31, 0.01, 1.0] } else { [1.0, 0.82, 0.43, 1.0] }),
+            Some(true) => ("shift-moon", glyph::MOON, if dark_ink { [0.34, 0.22, 0.67, 1.0] } else { [0.81, 0.78, 1.0, 1.0] }),
+            None => ("shift-moon", glyph::MOON, cx.theme.muted),
         };
-        if self.pending.is_some() { color[3] *= 0.55; }
-        let mut wash = color;
-        wash[3] *= 0.16;
-        let d = 31.0_f32.min(r[3]).min(r[2]);
-        ui.quad(lucent_render::Quad::new(x-d/2.0,y-d/2.0,d,d,wash).radius(d/2.0));
-        ui.glyph(icon, 15.0, x, y, color);
+        if self.pending.is_some() { ink[3] *= 0.55; }
+        // A single square glass tile, with the same corners as its neighbours.
+        let s = (r[2].min(r[3]) * 0.51).clamp(15.0, 23.0).round();
+        if !ui.loaded_mask(&crate::ui::icons::lucide_key(key), [x - s * 0.5, y - s * 0.5, s, s], ink) {
+            ui.glyph(fallback, s * 0.80, x, y, ink);
+        }
     }
 
     fn tick(&self, _: &Cx, _: bool) -> Option<f32> {

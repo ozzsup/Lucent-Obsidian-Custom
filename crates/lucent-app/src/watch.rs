@@ -24,19 +24,14 @@ fn buttons_down() -> bool {
     unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 }
 }
 
-/// A game can keep reporting a position while using relative motion to aim.
-/// A missing, hidden or touch-suppressed Windows cursor is never a reveal.
-fn visible_pointer() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, GetCursorInfo};
-    let mut info = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
-    unsafe { GetCursorInfo(&mut info) }.is_ok() && info.flags == CURSOR_SHOWING && !info.hCursor.is_invalid()
+/// The edge belongs to a game even when its menu shows a desktop pointer.
+/// Gate only the game display, and do not inherit that gate on a focus change.
+fn game_here(fg: Option<&ForegroundInfo>, monitor: RECT) -> bool {
+    fg.is_some_and(|f| f.game && !f.own_process && f.monitor == monitor)
 }
 
-fn allow_edge(reveal: bool, only_max: bool, elsewhere: bool, fullscreen: bool, local_game: bool, pointer: bool) -> bool {
-    if local_game {
-        return reveal && fullscreen && pointer;
-    }
-    only_max || (reveal && (elsewhere || fullscreen))
+fn allow_edge(reveal: bool, only_max: bool, elsewhere: bool, fullscreen: bool, game: bool) -> bool {
+    !game && (only_max || (reveal && (elsewhere || fullscreen)))
 }
 
 const FULLSCREEN_POLL: Duration = Duration::from_millis(150);
@@ -54,6 +49,8 @@ const NULL_FG_GRACE: Duration = Duration::from_millis(1000);
 pub enum Event {
     /// Dock `index` is behind a fullscreen app on its monitor (true) or not any more.
     Fullscreen(usize, isize, bool),
+    /// The pointer revealed this dock while the application still covers its screen.
+    EdgeReveal(usize, isize),
     AutoHide(usize, AutoHideEffect),
     /// Whatever keeps dock `index` open was left behind (`StaleHold`): close it.
     ReleaseHolds(usize),
@@ -184,7 +181,8 @@ struct PerDock {
     video: bool,
     /// The window that covers this screen (`keep_others`), 0 when none.
     cover: isize,
-    other_focus_max: Option<(Instant, RECT, bool)>,
+    cover_game: bool,
+    other_focus_max: Option<(Instant, RECT, Option<bool>)>,
     maximized: bool,
     /// Keeps the dock behind a fullscreen app through foreground flickers, and the window that hid it.
     hold: FullscreenHold,
@@ -207,6 +205,15 @@ pub fn fullscreen_in_front(monitor: RECT) -> bool {
 }
 
 impl PerDock {
+    // A held fullscreen hide can outlive a foreground change. Never replace
+    // this display's covering HWND with a window from another display.
+    fn remember_cover(&mut self, fg: Option<&ForegroundInfo>, monitor: RECT, hwnd: isize) {
+        if fg.is_some_and(|f| !f.own_process) && !elsewhere(fg, monitor) {
+            self.cover = hwnd;
+            self.cover_game = game_here(fg, monitor);
+        }
+    }
+
     /// True while a window animation runs (`genie`): the dock on
     /// screen stays as it is, so it never blinks away and pops back mid-pour. Once a restored window has landed
     /// (`landing`) the edge peek ends too, so the bar does not linger over it.
@@ -246,7 +253,12 @@ impl PerDock {
     }
 
     fn visibility_event(&mut self, index: usize, state: bool) -> Option<Event> {
-        (self.full.replace(state) != Some(state)).then_some(Event::Fullscreen(index, self.hwnd, state))
+        let old = self.full.replace(state);
+        if old == Some(state) { return None; }
+        if old == Some(true) && !state && self.peek {
+            return Some(Event::EdgeReveal(index, self.hwnd));
+        }
+        Some(Event::Fullscreen(index, self.hwnd, state))
     }
 }
 
@@ -301,15 +313,29 @@ pub fn maximized_on(fg: Option<&ForegroundInfo>, monitor: RECT) -> bool {
 /// Any visible, uncloaked, maximized app window on `monitor`: keeps the adaptive bar stretched when a smaller
 /// unmaximized window is opened on top of a maximized app.
 fn any_maximized_on(monitor: RECT) -> bool {
+    covering_window(monitor, false).is_some()
+}
+
+/// The frontmost maximized window on this display, or a borderless fullscreen
+/// game when requested. Preserve its game flag across changes of keyboard focus.
+fn covering_window(monitor: RECT, include_games: bool) -> Option<bool> {
     struct Ctx {
         monitor: RECT,
-        found: bool,
+        include_games: bool,
+        found: Option<bool>,
     }
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
         unsafe {
-            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
                 return BOOL(1);
+            }
+            if !IsZoomed(hwnd).as_bool() {
+                let mut r = RECT::default();
+                if !ctx.include_games || windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut r).is_err()
+                    || r.left > ctx.monitor.left || r.top > ctx.monitor.top || r.right < ctx.monitor.right || r.bottom < ctx.monitor.bottom {
+                    return BOOL(1);
+                }
             }
             let mut cloaked = 0u32;
             let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, std::mem::size_of::<u32>() as u32);
@@ -318,14 +344,15 @@ fn any_maximized_on(monitor: RECT) -> bool {
             }
         }
         if let Some(info) = foreground_info(hwnd) {
-            if !desktop_in_front(Some(&info)) && !info.own_process && !info.wallpaper && info.monitor == ctx.monitor {
-                ctx.found = true;
+            if !desktop_in_front(Some(&info)) && !info.wallpaper && info.monitor == ctx.monitor
+                && (info.zoomed || (ctx.include_games && info.game && maximized_on(Some(&info), ctx.monitor))) {
+                ctx.found = Some(info.game);
                 return BOOL(0);
             }
         }
         BOOL(1)
     }
-    let mut ctx = Ctx { monitor, found: false };
+    let mut ctx = Ctx { monitor, include_games, found: None };
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
     }
@@ -476,17 +503,17 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             // What hides the bar is the window in front; what keeps it stretched may sit behind it.
             // The foreground may be on a different screen. Inspect this monitor
             // independently, with a bounded polling cost even during edge dwell.
-            let away = keep_others && hide_max && elsewhere(fg.as_ref(), d.monitor);
-            let behind = if away {
+            let away = keep_others && elsewhere(fg.as_ref(), d.monitor);
+            let behind = if away && (hide_max || hide_full || game_mode) {
                 if st.other_focus_max.is_none_or(|(t,m,_)| m != d.monitor || now.duration_since(t) >= Duration::from_millis(240)) {
-                    st.other_focus_max = Some((now,d.monitor,any_maximized_on(d.monitor)));
+                    st.other_focus_max = Some((now, d.monitor, covering_window(d.monitor, true)));
                 }
-                st.other_focus_max.is_some_and(|(_,_,max)| max)
+                st.other_focus_max.and_then(|(_, _, game)| game)
             } else {
                 st.other_focus_max = None;
-                false
+                None
             };
-            let front_max = maximized_on(fg.as_ref(), d.monitor) || behind;
+            let front_max = maximized_on(fg.as_ref(), d.monitor) || (hide_max && behind.is_some());
             let maximized = if adaptive_keep_stretched || adaptive_split_stretch {
                 let transient_focus = fg.as_ref().is_none_or(|f| f.own_process);
                 let raw = if transient_focus {
@@ -519,7 +546,8 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                 }
             }
             // A maximized window and a fullscreen app use the same reveal gesture.
-            let local_game = gaming && (!keep_others || fg.as_ref().is_some_and(|f| f.monitor == d.monitor));
+            let game_front = game_here(fg.as_ref(), d.monitor);
+            let local_game = (gaming && (!keep_others || game_front)) || (game_mode && behind == Some(true));
             let only_max = hide_max && front_max && !(hide_full && fullscreen) && !local_game;
             let mut full = (hide_full && fullscreen) || (hide_max && front_max);
             full |= local_game;
@@ -541,10 +569,8 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             let mut covered_elsewhere = false;
             if keep_others {
                 if full {
-                    if real && !away {
-                        st.cover = front.0 as isize;
-                    }
-                } else if st.cover != 0 && elsewhere(fg.as_ref(), d.monitor) && still_covers(st.cover, d.monitor) {
+                    st.remember_cover(fg.as_ref(), d.monitor, front.0 as isize);
+                } else if st.cover != 0 && away && still_covers(st.cover, d.monitor) {
                     full = true;
                     covered_elsewhere = true;
                 } else {
@@ -553,12 +579,15 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             } else {
                 st.cover = 0;
             }
-            // The desktop pointer is available in game menus. Keep game mode
-            // quiet during captured gameplay and leave other monitors independent.
-            let pointer = !local_game || (fullscreen && visible_pointer());
+            let block_game = local_game || game_front || behind == Some(true) || (covered_elsewhere && st.cover_game);
+            // Start transfers focus to its search field. The fullscreen hold
+            // still covers the screen, but the foreground flags just went away.
+            // Keep the existing peek through that handoff, even before the
+            // opening flyout has published its first hit rectangles.
+            let handoff = st.peek && !real && !block_game;
             if keep {
                 full = false;
-            } else if full && allow_edge(reveal, only_max, covered_elsewhere, fullscreen, local_game, pointer) {
+            } else if handoff || (full && allow_edge(reveal, only_max, covered_elsewhere, fullscreen, block_game)) {
                 edge_eligible = true;
                 if let Some(c) = cursor {
                     let wait = if only_max { MAXIMIZED_DWELL } else { FULLSCREEN_DWELL };
@@ -568,7 +597,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                 } else {
                     st.dwell.reset();
                 }
-                full = !st.peek;
+                full &= !st.peek;
             } else {
                 st.peek = false;
                 st.left_at = None;
@@ -685,15 +714,56 @@ mod tests {
     }
 
     #[test]
-    fn game_menu_can_reveal_but_captured_play_and_windowed_games_cannot() {
-        assert!(allow_edge(true, false, false, true, true, true));
-        assert!(!allow_edge(true, false, false, true, true, false));
-        assert!(!allow_edge(false, false, false, true, true, true));
-        assert!(!allow_edge(true, false, false, false, true, true));
-        // Video players hide the cursor when idle. Moving still reveals on their screen.
-        assert!(allow_edge(true, false, false, true, false, false));
-        assert!(allow_edge(true, false, true, false, false, false));
-        assert!(allow_edge(false, true, false, false, false, false));
+    fn game_cover_survives_focus_on_another_screen_without_maximized_hiding() {
+        let mut game = fg("SDL_app", RECT::default(), true);
+        game.game = true;
+        let mut other = fg("Chrome_WidgetWin_1", RECT::default(), false);
+        other.monitor = RECT { left: 2560, top: -219, right: 3640, bottom: 1701 };
+        let mut st = PerDock::default();
+        st.remember_cover(Some(&game), game.monitor, 41);
+        st.remember_cover(Some(&other), game.monitor, 52);
+        assert_eq!((st.cover, st.cover_game), (41, true));
+        assert!(!allow_edge(true, false, true, false, st.cover_game));
+        other.monitor = game.monitor;
+        st.remember_cover(Some(&other), game.monitor, 52);
+        assert_eq!((st.cover, st.cover_game), (52, false));
+    }
+
+    #[test]
+    fn games_block_edge_reveal_on_their_own_display_even_in_menus() {
+        let mut game = fg("SDL_app", RECT::default(), true);
+        game.game = true;
+        let other = RECT { left: 2560, top: -219, right: 3640, bottom: 1701 };
+        assert!(game_here(Some(&game), game.monitor));
+        assert!(!game_here(Some(&game), other));
+        for (max, away, full) in [(true, false, false), (false, true, false), (false, false, true)] {
+            assert!(!allow_edge(true, max, away, full, true));
+            assert!(allow_edge(true, max, away, full, false));
+        }
+    }
+
+    #[test]
+    fn start_focus_keeps_one_reveal_until_the_menu_closes() {
+        let monitor = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let mut d = Dock { window: monitor, monitor, hwnd: 91, scale: 1.0, ..Dock::default() };
+        let mut st = PerDock { hwnd: 91, full: Some(true), ..PerDock::default() };
+        let now = Instant::now();
+        for t in [0, 65] {
+            st.edge_peek(&d, DockEdge::Bottom, POINT { x: 700, y: 1439 }, false, now + Duration::from_millis(t), FULLSCREEN_DWELL);
+        }
+        assert_eq!(st.visibility_event(0, !st.peek), Some(Event::EdgeReveal(0, 91)));
+        let away = POINT { x: 720, y: 890 };
+        for t in [85, 300, 600, 1700] {
+            d.hold = true;
+            st.edge_peek(&d, DockEdge::Bottom, away, false, now + Duration::from_millis(t), FULLSCREEN_DWELL);
+            assert!(st.peek);
+            assert_eq!(st.visibility_event(0, !st.peek), None);
+        }
+        d.hold = false;
+        for t in [1800, 2000] {
+            st.edge_peek(&d, DockEdge::Bottom, away, false, now + Duration::from_millis(t), FULLSCREEN_DWELL);
+        }
+        assert_eq!(st.visibility_event(0, !st.peek), Some(Event::Fullscreen(0, 91, true)));
     }
 
     #[test]

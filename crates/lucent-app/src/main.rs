@@ -2784,12 +2784,26 @@ impl App {
 
     fn on_watch(&mut self, event: watch::Event, event_loop: &ActiveEventLoop) {
         match event {
+            watch::Event::EdgeReveal(i, hwnd) => {
+                let Some(bar) = self.bars.get_mut(i).filter(|b| b.hwnd.0 as isize == hwnd) else { return };
+                bar.full = false;
+                bar.auto_hidden = false;
+                if !bar.shown {
+                    bar.last_frame = None;
+                    bar.dock.begin_edge_reveal(motion::reduced());
+                }
+                bar.show();
+                set_overlays_hidden(self.bars.iter().any(|b| b.full));
+                if let Some(is) = &mut self.island { is.sync_visible(); }
+            }
             watch::Event::Fullscreen(i, hwnd, full) => {
                 let Some(bar) = self.bars.get_mut(i).filter(|b| b.hwnd.0 as isize == hwnd) else { return };
                 bar.full = full;
                 if full {
                     bar.dock.dismiss();
+                    if bar.shown { bar.renderer.retire_frame(); }
                     bar.hide();
+                    bar.dock.begin_edge_reveal(true);
                 } else if !bar.auto_hidden {
                     bar.show();
                 }
@@ -3014,7 +3028,7 @@ impl App {
 
     /// The docks, auto-hide and fullscreen rules for the watcher.
     fn sync_watch(&self) {
-        let docks = self.bars.iter().map(|b| watch::Dock { monitor: b.monitor_rect, window: b.window_rect, rects: Vec::new(), scale: b.scale, hold: false, revealed: false, hwnd: b.hwnd.0 as isize, edge: Some(DockEdge::parse(&b.dock.settings.position)), full: b.full, auto_hidden: b.auto_hidden || b.dock.slid_away() }).collect();
+        let docks = self.bars.iter().map(|b| watch::Dock { monitor: b.monitor_rect, window: b.window_rect, rects: Vec::new(), scale: b.scale, hold: b.dock.holds(), revealed: false, hwnd: b.hwnd.0 as isize, edge: Some(DockEdge::parse(&b.dock.settings.position)), full: b.full, auto_hidden: b.auto_hidden || b.dock.slid_away() }).collect();
         let s = &self.settings;
         // Kept on the other screens, the covered one's bar is still a rest at the edge away.
         let keep_others = s.keep_other_screens;
@@ -5137,7 +5151,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::Focused(false) => {
                 let bar = &mut self.bars[i];
-                if bar.dock.focus_lost() {
+                if !overlay::has_keyboard(bar.hwnd) && bar.dock.focus_lost() {
                     bar.redraw();
                 }
             }
@@ -5780,7 +5794,10 @@ fn main() {
     };
     match event_loop.run_app(&mut app) {
         Ok(()) => lucent_core::win32::exit_log("lucent-obsidian: run loop exit"),
-        Err(e) => lucent_core::win32::exit_log(&format!("lucent-obsidian: run loop failed: {e}")),
+        Err(e) => {
+            lucent_core::win32::exit_log(&format!("lucent-obsidian: run loop failed: {e}"));
+            app.error.get_or_insert_with(|| e.to_string());
+        }
     }
     // Every way out of the loop gives the taskbar back (TaskbarGuard's Drop; idempotent after `quit`).
     genie::set_title_bar_hook(false);

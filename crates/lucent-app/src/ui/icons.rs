@@ -67,7 +67,12 @@ pub fn lucide_key(name: &str) -> String {
 /// webview's lucide-react default) so it stays crisp at 13 px as at 200 %. The colour comes from the quad (`mask`).
 pub fn lucide_mips(name: &str) -> Option<Vec<Vec<u8>>> {
     use resvg::{tiny_skia, usvg};
-    let body = super::lucide::ICONS.iter().find(|(n, _)| *n == name)?.1;
+    let body = match name {
+        // Original masks shared visually with the NightShift tray and confirmation.
+        "shift-sun" => r#"<circle cx="12" cy="12" r="5.25" fill="white" stroke="none"/><path stroke-width="2.1" d="M12 1.5V4M12 20v2.5M1.5 12H4M20 12h2.5M4.6 4.6l1.75 1.75M17.65 17.65l1.75 1.75M4.6 19.4l1.75-1.75M17.65 6.35l1.75-1.75"/>"#,
+        "shift-moon" => r#"<path stroke="none" fill="white" d="M10 2.1C-.9 4.25-.3 20.45 10.9 21.9C16.2 22.65 20.15 19.6 21.8 15.1C14.15 18.3 6.6 10.6 10 2.1ZM17 1.8Q17.55 5.85 21.5 6.4Q17.55 7.05 17 11Q16.4 7.05 12.5 6.4Q16.4 5.85 17 1.8Z"/>"#,
+        _ => super::lucide::ICONS.iter().find(|(n, _)| *n == name)?.1,
+    };
     let doc = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{body}</svg>"#
     );
@@ -372,6 +377,17 @@ pub fn cover_palette(image: &image::DynamicImage) -> Option<[[f32; 3]; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nightshift_symbols_have_ink_and_transparent_margins() {
+        for name in ["shift-moon", "shift-sun"] {
+            let mips = lucide_mips(name).unwrap();
+            let slot = &mips[3];
+            assert_eq!(slot.len(), 16 * 16 * 4);
+            assert!(slot.chunks_exact(4).filter(|p| p[3] > 170).count() > 35);
+            assert_eq!(slot[3], 0);
+        }
+    }
 
     #[test]
     fn tray_icon_slots_use_uniform_logical_sizes_at_each_dpi() {

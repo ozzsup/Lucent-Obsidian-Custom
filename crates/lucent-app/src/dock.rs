@@ -497,6 +497,7 @@ pub struct Dock {
     /// Auto-hide: 0 = in place, 1 = slid below the window's bottom edge.
     slide: f32,
     slide_target: f32,
+    edge_elapsed: Option<f32>,
     /// The window preview card, its fade-in, the app hovered toward it (and for how long, s), a press on one of its
     /// items (index, on its close button), and an app list that changed under it.
     pub preview: Option<Preview>,
@@ -705,6 +706,7 @@ impl Dock {
             swallow: false,
             slide: 0.0,
             slide_target: 0.0,
+            edge_elapsed: None,
             preview: None,
             preview_alpha: 0.0,
             hover_app: None,
@@ -1180,8 +1182,28 @@ impl Dock {
         self.slide_target > 0.5
     }
 
+    /// Start off-screen only for an intentional reveal, never on a focus
+    /// change or a new capture. A fresh clock excludes time spent hidden.
+    pub fn begin_edge_reveal(&mut self, reduced: bool) {
+        self.slide_target = 0.0;
+        self.slide = if reduced { 0.0 } else { 1.0 };
+        self.edge_elapsed = (!reduced).then_some(0.0);
+    }
+
+    fn step_slide(&mut self, dt: f32) -> bool {
+        if let Some(elapsed) = self.edge_elapsed {
+            let time = elapsed + dt.clamp(0.0, 0.04);
+            let t = (time / 0.225).min(1.0);
+            self.slide = 1.0 - t * t * (3.0 - 2.0 * t);
+            self.edge_elapsed = (t < 1.0).then_some(time);
+            return t < 1.0;
+        }
+        approach(&mut self.slide, self.slide_target, 1.0 - (-dt * SLIDE_RATE).exp(), 0.002)
+    }
+
     /// Auto-hide: slide out (true) or back in.
     pub fn set_hidden(&mut self, hidden: bool) {
+        if hidden { self.edge_elapsed = None; }
         self.slide_target = if hidden { 1.0 } else { 0.0 };
         if hidden {
             self.dismiss();
@@ -1922,7 +1944,7 @@ impl Dock {
             self.pill_w = self.layout.width;
         }
         moving |= approach(&mut self.pill_w, self.layout.width, k, 0.05);
-        moving |= approach(&mut self.slide, self.slide_target, 1.0 - (-dt * SLIDE_RATE).exp(), 0.002);
+        moving |= self.step_slide(dt);
         let full = self.full_target();
         if first {
             self.full = full;
@@ -4953,6 +4975,26 @@ mod tests {
         assert_eq!(pick(Action::StartOval), (true, 1.75));
         assert_eq!(pick(Action::StartCircle), (true, 1.0));
         assert_eq!(pick(Action::StartSquare), (false, 1.0));
+    }
+
+    #[test]
+    fn edge_reveal_glides_once_and_respects_reduced_motion() {
+        for hz in [30.0, 60.0, 144.0] {
+            let mut d = dock(Lang::En);
+            let rest = d.pill()[1];
+            d.begin_edge_reveal(false);
+            let mut previous = 1.0;
+            for _ in 0..(hz * 0.25) as usize {
+                d.step_slide(1.0 / hz);
+                assert!(d.slide <= previous && previous - d.slide < 0.23);
+                previous = d.slide;
+            }
+            assert_eq!(d.pill()[1], rest);
+            assert!(d.edge_elapsed.is_none());
+            d.begin_edge_reveal(true);
+            assert!(!d.step_slide(1.0 / hz));
+            assert_eq!(d.slide, 0.0);
+        }
     }
 
     #[test]

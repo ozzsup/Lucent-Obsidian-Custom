@@ -791,6 +791,28 @@ impl GlassRenderer {
         ([vx, vy, w, h], u)
     }
 
+    /// Do not let DWM briefly show the previous, fully extended bar the next
+    /// time the hidden window becomes visible. No capture or blur is needed.
+    pub fn retire_frame(&mut self) {
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            _ => return,
+        };
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("retire dock") });
+        drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        }));
+        self.queue.submit([encoder.finish()]);
+        self.queue.present(frame);
+    }
+
     /// Draw the glass, then the glass of the open `cards` (menus, flyouts: all with the first one's frost), then `quads`
     /// and `texts` over it, and present. `over`: the first quad and the first text of the
     /// top layer (a menu): texts are drawn after the quads of their layer, so one layer's card never covers its own

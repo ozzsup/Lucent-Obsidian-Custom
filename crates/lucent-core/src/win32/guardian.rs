@@ -30,18 +30,61 @@ pub fn spawn() {
     }
 }
 
+const RETRIES: &str = "LUCENT_DOCK_RECOVERIES";
+
+fn retry(code: u32, attempts: usize, uptime: u64) -> Option<(usize, u64)> {
+    if code == 0 || code == 0xc000013a { return None; }
+    let used = if uptime >= 120 { 0 } else { attempts };
+    [2, 5, 15].get(used).map(|&delay| (used + 1, delay))
+}
+
+fn recover(code: u32, uptime: u64) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+    let used = std::env::var(RETRIES).ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let Some((next, delay)) = retry(code, used, uptime) else { return };
+    let Ok(exe) = std::env::current_exe() else { return };
+    if unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } != 0 { return; }
+    std::thread::sleep(std::time::Duration::from_secs(delay));
+    if unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } != 0 || instance_running(OPTIMIZED_MUTEX) || instance_running(TAURI_MUTEX) { return; }
+    exit_log(&format!("guardian: restarting the dock after {code:#x} (attempt {next})"));
+    if let Err(e) = Command::new(exe).env(RETRIES, next.to_string()).creation_flags(CREATE_NO_WINDOW.0).spawn() {
+        exit_log(&format!("guardian: restart failed: {e}"));
+    }
+}
+
+#[test]
+fn retry_only_on_abnormal_exit_with_a_finite_backoff() {
+    assert_eq!(retry(0, 0, 60), None);
+    assert_eq!(retry(0xc000013a, 1, 200), None);
+    assert_eq!(retry(0xc0000005, 0, 50), Some((1, 2)));
+    assert_eq!(retry(101, 1, 50), Some((2, 5)));
+    assert_eq!(retry(1, 2, 50), Some((3, 15)));
+    assert_eq!(retry(1, 3, 50), None);
+    assert_eq!(retry(1, 3, 120), Some((1, 2)));
+}
+
 /// Guardian entry point: block until `pid` exits, then repair if needed.
 pub fn run(pid: u32) {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Threading::{PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    let since = std::time::Instant::now();
     unsafe {
-        let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
+        // SYNCHRONIZE alone cannot read the exit status. Preserve Explorer
+        // repair even when Windows denies the optional query permission.
+        let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+            .or_else(|_| OpenProcess(PROCESS_SYNCHRONIZE, false, pid)) else {
             // The watched process is already gone.
             taskbar::repair_from_persisted();
             super::appbar::repair_from_persisted();
             return;
         };
+        let mut path = [0u16; 1024];
+        let mut len = path.len() as u32;
+        let own = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, windows::core::PWSTR(path.as_mut_ptr()), &mut len).is_ok()
+            && std::env::current_exe().is_ok_and(|exe| exe.as_os_str() == std::ffi::OsString::from_wide(&path[..len as usize]));
         let waited = WaitForSingleObject(handle, INFINITE);
         let mut code = 0u32;
-        let _ = windows::Win32::System::Threading::GetExitCodeProcess(handle, &mut code);
+        let known = windows::Win32::System::Threading::GetExitCodeProcess(handle, &mut code).is_ok();
         let _ = CloseHandle(handle);
         if waited == WAIT_OBJECT_0 {
             // Exit code 0 after a logged quit is normal; anything else is a crash or a hard kill.
@@ -49,6 +92,7 @@ pub fn run(pid: u32) {
             taskbar::repair_from_persisted();
             // A killed Lucent never removed its appbars: Explorer would keep their bands off the work area.
             super::appbar::repair_from_persisted();
+            if own && known { recover(code, since.elapsed().as_secs()); }
         }
     }
 }

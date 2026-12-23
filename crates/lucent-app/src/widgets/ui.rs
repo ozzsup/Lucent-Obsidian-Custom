@@ -11,7 +11,7 @@ use super::{Act, Cx};
 use crate::dock::{Button, Measure};
 use crate::ui::menu;
 use crate::ui::paint::{Align, Painter};
-use crate::ui::theme::{Body, Theme, lighten, rgba, with_alpha};
+use crate::ui::theme::{Body, Theme, rgba, with_alpha};
 
 /// The Lucide icon (`ui::lucide::ICONS`) the 2.x web bar drew where the native bar draws a Segoe Fluent glyph.
 pub fn lucide_for(g: char) -> Option<&'static str> {
@@ -748,17 +748,17 @@ impl<'a> Ui<'a> {
 
     /// Switch, 34 x 20 (`x` = its start). True when it flips: a click, or the thumb dragged past the middle.
     pub fn toggle(&mut self, x: f32, cy: f32, on: bool) -> bool {
-        self.lens_switch([x, cy - crate::widgets::ls(10.0), 34.0, 20.0], on, None)
+        self.frosted_switch([x, cy - crate::widgets::ls(10.0), 34.0, 20.0], on, None)
     }
 
     /// The Settings rows' larger one, 46 x 26. Keyed by a stable `id`: a scrolled row never takes over another row's travel.
     pub fn toggle_large_id(&mut self, id: u64, x: f32, cy: f32, on: bool) -> bool {
-        self.lens_switch([x, cy - crate::widgets::ls(13.0), 46.0, 26.0], on, Some(id))
+        self.frosted_switch([x, cy - crate::widgets::ls(13.0), 46.0, 26.0], on, Some(id))
     }
 
     /// The Start menu's switch, 36 x 20.
     pub fn glass_toggle(&mut self, x: f32, cy: f32, on: bool) -> bool {
-        self.lens_switch([x, cy - crate::widgets::ls(10.0), 36.0, 20.0], on, None)
+        self.frosted_switch([x, cy - crate::widgets::ls(10.0), 36.0, 20.0], on, None)
     }
 
     /// A switch's eased travel 0..1 (~0.2 s); `held`: where the pointer holds it.
@@ -783,74 +783,51 @@ impl<'a> Ui<'a> {
         p
     }
 
-    /// Every switch: a smoky glass pill and a clear glass lens, taller than the pill, that slides over it and lights
-    /// a glowing core when on (accent underglow beneath). The lens eases across in ~0.2 s.
+    /// A frosted pill with an inset thumb. Keep the original generous hit target.
     /// Dragged, the thumb follows the pointer and the side it is let go on counts: back where it started changes nothing.
-    fn lens_switch(&mut self, r: [f32; 4], on: bool, id: Option<u64>) -> bool {
-        let track = self.t().track;
-        let off = [lighten(track, 0.06), track, lighten(track, -0.05)];
+    fn frosted_switch(&mut self, r: [f32; 4], on: bool, id: Option<u64>) -> bool {
         // Without an id it is keyed by place: a scrolled switch gets a new key and simply starts at rest.
         let key = self.id_base ^ id.unwrap_or_else(|| ((r[0].round() as i64 as u64) << 32) ^ (r[1].round() as i64 as u64)) ^ 0x5717_c400;
         let hit = [r[0] - 4.0, r[1] - r[3] * 0.25, r[2] + 8.0, r[3] * 1.5];
         if self.enabled && self.input.press.is_some_and(|(x, y, b)| b == Button::Left && inside(hit, (x, y))) {
             self.input.active = Some(key);
         }
+        let h = (r[2] * 0.5).min(r[3]);
+        let travel = r[2] - h;
         let mut held = None;
         if let (true, Some((x, ..))) = (self.input.active == Some(key), self.input.press_at) {
             let dx = if self.rtl() { x - self.input.cursor.0 } else { self.input.cursor.0 - x };
             self.input.dragged |= dx.abs() > 3.0;
             if self.input.dragged {
-                held = Some((if on { 1.0 } else { 0.0 } + dx / (r[2] - r[3])).clamp(0.0, 1.0));
+                held = Some((if on { 1.0 } else { 0.0 } + dx / travel).clamp(0.0, 1.0));
             }
         }
         let p = self.switch_travel(key, on, held);
         let mix = |a: [f32; 4], b: [f32; 4]| [a[0] + (b[0] - a[0]) * p, a[1] + (b[1] - a[1]) * p, a[2] + (b[2] - a[2]) * p, a[3] + (b[3] - a[3]) * p];
-        let rad = r[3] / 2.0;
-        // On = the accent colour (any hue picked in Settings), shaded from lit top to deep bottom.
-        let a = self.t().accent;
-        let shade = |k: f32, alpha: f32| [a[0] * k, a[1] * k, a[2] * k, alpha];
-        if p > 0.0 {
-            self.quad(Quad::new(r[0] + 3.0, r[1] + 7.0, r[2] - 6.0, r[3], with_alpha(a, 0.45 * p)).radius(rad).soft(7.0));
-        }
-        // Soft shadow under the whole switch.
-        self.quad(Quad::new(r[0] + 2.0, r[1] + 5.0, r[2] - 4.0, r[3], [0.0, 0.0, 0.0, 0.32]).radius(rad).soft(6.0));
-        // The track follows its resting colours before blending into the accent.
-        let top = mix(off[0], shade(1.0, 0.96));
-        let mid = mix(off[1], shade(0.78, 0.96));
-        let bot = mix(off[2], shade(0.58, 0.96));
+        let top = r[1] + (r[3] - h) * 0.5;
+        let track = [
+            mix(rgba(100, 107, 125, 0.86), rgba(150, 152, 251, 0.97)),
+            mix(rgba(77, 84, 101, 0.84), rgba(124, 117, 237, 0.96)),
+            mix(rgba(54, 60, 75, 0.88), rgba(99, 83, 222, 0.97)),
+        ];
         self.quad(
-            Quad::new(r[0], r[1], r[2], r[3], [0.0; 4])
-                .radius(rad)
-                .ramp(0.0, [0.0, 0.5, 1.0], [top, mid, bot])
-                .border_ramp(1.0, [[1.0, 1.0, 1.0, 0.55 - 0.4 * p], [1.0, 1.0, 1.0, 0.08], [0.0, 0.0, 0.0, 0.18]]),
+            Quad::new(r[0], top, r[2], h, [0.0; 4])
+                .radius(h * 0.5)
+                .ramp(0.0, [0.0, 0.5, 1.0], track)
+                .border_ramp(0.85, [[1.0, 1.0, 1.0, 0.46], [1.0, 1.0, 1.0, 0.23], [1.0, 1.0, 1.0, 0.17]]),
         );
-        // Travel 0..1 toward the reading end.
-        let f = if self.rtl() { 1.0 - p } else { p };
-        let k = r[3] - 4.0;
-        let kx = r[0] + 2.0 + (r[2] - 4.0 - k) * f;
-        let (cx, cy) = (kx + k / 2.0, r[1] + rad);
-        // Inner knob: a solid disc that holds the light (pale off, dark on).
-        let knob = [mix([1.0, 1.0, 1.0, 0.98], shade(0.62, 1.0)), mix([0.9, 0.91, 0.93, 0.98], shade(0.45, 1.0)), mix([0.82, 0.83, 0.86, 0.98], shade(0.32, 1.0))];
-        self.quad(Quad::new(kx, r[1] + 2.0, k, k, [0.0; 4]).radius(k / 2.0).ramp(0.0, [0.0, 0.5, 1.0], knob));
-        // The glowing core: a halo, then a bright dot.
-        self.quad(Quad::new(cx - 6.0, cy - crate::widgets::ls(6.0), 12.0, 12.0, [1.0, 1.0, 1.0, 0.55]).radius(6.0).soft(4.0));
-        self.quad(Quad::new(cx - 3.0, cy - crate::widgets::ls(3.0), 6.0, 6.0, [0.98, 0.98, 1.0, 1.0]).radius(3.0));
-        // The lens: clear glass ~1.5x the pill's height over the knob; mid-travel it stretches like a moving drop.
-        let stretch = (std::f32::consts::PI * p).sin();
-        let lh = r[3] * 1.5 - 2.0 * stretch;
-        let lw = r[3] * 1.3 + 10.0 * stretch;
-        let lx = cx - lw / 2.0;
-        let ly = cy - lh / 2.0;
-        self.quad(Quad::new(lx + 1.0, ly + 3.0, lw - 2.0, lh - 1.0, [0.0, 0.0, 0.0, 0.16]).radius(lw.min(lh) / 2.0).soft(5.0));
+        let inset = h * (2.5 / 22.0);
+        let side = h - 2.0 * inset;
+        let x = r[0] + inset + travel * if self.rtl() { 1.0 - p } else { p };
+        let y = top + inset;
+        let base = mix(rgba(198, 206, 220, 1.0), rgba(228, 228, 255, 1.0));
+        self.quad(Quad::new(x, y + h * 0.06, side, side, [0.04, 0.05, 0.12, 0.27]).radius(side * 0.5).soft(1.0));
         self.quad(
-            Quad::new(lx, ly, lw, lh, [0.0; 4])
-                .radius(lw.min(lh) / 2.0)
-                .ramp(0.0, [0.0, 0.5, 1.0], [[1.0, 1.0, 1.0, 0.16], [1.0, 1.0, 1.0, 0.03], [1.0, 1.0, 1.0, 0.1]])
-                // Bright top rim, faint sides, a cool / warm prism along the bottom edge.
-                .border_ramp(1.2, [[1.0, 1.0, 1.0, 0.9], [0.85, 0.92, 1.0, 0.28], [1.0, 0.9, 0.82, 0.6]]),
+            Quad::new(x, y, side, side, [0.0; 4])
+                .radius(side * 0.5)
+                .ramp(0.0, [0.0, 0.48, 1.0], [[1.0; 4], mix(rgba(230, 235, 243, 1.0), rgba(243, 243, 255, 1.0)), base])
+                .border(0.7, [1.0, 1.0, 1.0, 0.48]),
         );
-        self.quad(Quad::new(lx + lw * 0.22, ly + 2.5, lw * 0.56, 4.0, [1.0, 1.0, 1.0, 0.55]).radius(2.0).soft(1.5));
-        self.quad(Quad::new(lx + lw * 0.3, ly + lh - 5.0, lw * 0.4, 2.5, [1.0, 1.0, 1.0, 0.3]).radius(1.25).soft(1.5));
         self.a11y_kind.set(Kind::Switch(on));
         // Asked every frame: it also counts the switch among the keyboard's stops.
         let clicked = self.clicked(hit);
