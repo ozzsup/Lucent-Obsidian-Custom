@@ -17,6 +17,9 @@ use super::taskbar;
 
 pub const GUARDIAN_FLAG: &str = "--lucent-guardian";
 
+fn ready(pid:u32)->String { format!(r"Local\LucentObsidian.Guardian.{pid}") }
+pub fn watching()->bool { instance_running(&ready(std::process::id())) }
+
 /// Launch the guardian for the current process. Failure is logged, never fatal.
 pub fn spawn() {
     let Ok(exe) = std::env::current_exe() else { return };
@@ -82,6 +85,7 @@ pub fn run(pid: u32) {
         let mut len = path.len() as u32;
         let own = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, windows::core::PWSTR(path.as_mut_ptr()), &mut len).is_ok()
             && std::env::current_exe().is_ok_and(|exe| exe.as_os_str() == std::ffi::OsString::from_wide(&path[..len as usize]));
+        let _ready = own.then(|| acquire_single_instance(&ready(pid))).flatten();
         let waited = WaitForSingleObject(handle, INFINITE);
         let mut code = 0u32;
         let known = windows::Win32::System::Threading::GetExitCodeProcess(handle, &mut code).is_ok();
@@ -89,6 +93,7 @@ pub fn run(pid: u32) {
         if waited == WAIT_OBJECT_0 {
             // Exit code 0 after a logged quit is normal; anything else is a crash or a hard kill.
             super::exit_log(&format!("guardian: lucent pid {pid} ended with exit code {code:#x}"));
+            if own { super::banners::repair(Some(pid)); }
             taskbar::repair_from_persisted();
             // A killed Lucent never removed its appbars: Explorer would keep their bands off the work area.
             super::appbar::repair_from_persisted();

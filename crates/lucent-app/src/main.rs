@@ -63,6 +63,7 @@ mod shell;
 mod switcher;
 mod toast;
 mod activity;
+mod notice;
 mod backplate;
 mod ui;
 mod update;
@@ -140,6 +141,8 @@ const MAIN: &str = "dock";
 
 #[derive(Debug)]
 enum UserEvent {
+    NoticePulse,
+    Notices(u64, lucent_core::win32::notification_feed::Changes),
     PreviewActions { bar: WindowId, target: preview_actions::Target, actions: Vec<preview_actions::Action>, result: Option<bool> },
     /// DXGI published a new frame behind the pill of the dock with that label.
     Frame(String),
@@ -1558,6 +1561,8 @@ struct App {
     toasts: toast::Toasts,
     reset_toasts: toast::Toasts,
     activity: toast::Toasts,
+    notices: notice::Queue,
+    deferred_activity: Option<(Instant,toast::Toast)>,
     events: activity::Events,
     toast_due: Option<Instant>,
     /// The Alt+Tab switcher, built once the dock shows and kept hidden.
@@ -4349,7 +4354,14 @@ impl App {
     fn show_activity(&mut self, event_loop:&ActiveEventLoop, spec:toast::Toast) {
         let Some(anchor)=self.activity_anchor() else {return};
         let exclude = self.panels_excluded();
+        let windows = spec.notice.is_some();
+        if !windows && self.activity.notice_id().is_some() {
+            self.deferred_activity=Some((Instant::now(),spec));
+            return;
+        }
+        if windows {notice::presenting();}
         if let Err(e)=self.activity.push(event_loop,&mut self.gpus,spec,anchor,self.lang,exclude) {
+            if windows { notice::presented(); notice::failed(); self.notices.clear(); }
             eprintln!("lucent-obsidian: activity: {e}");
         }
     }
@@ -4365,7 +4377,7 @@ impl App {
 
     /// Show a toast. Under « Ne pas déranger » only system ones; none over a fullscreen app.
     fn toast(&mut self, event_loop: &ActiveEventLoop, mut t: toast::Toast) {
-        if activity::enabled(&self.settings) && t.id.starts_with("pomodoro-") && t.action.is_none() {
+        if activity::enabled(&self.settings) && t.action.is_none() && t.action_label.is_none() && t.secondary_label.is_none() {
             t.id=activity::ID.into();
             self.show_activity(event_loop,t);
             return;
@@ -4418,6 +4430,13 @@ impl App {
         let Some(bar) = self.bars.first() else { return };
         let style = panel::Style { settings: &self.settings, theme: &bar.dock.theme, size: &bar.dock.size, lang: self.lang };
         let frame = stack.draw(id, &style);
+        for key in frame.icons {
+            match self.icon_cache.get(&key) {
+                Some(mips) => stack.icon(&key,mips),
+                None if self.requested.insert(key.clone()) => {let _=self.icons.send(key);}
+                _ => {}
+            }
+        }
         for (key,src) in frame.pictures {
             if self.requested.insert(key.clone()) { let _=self.pictures.send((key,src)); }
         }
@@ -4578,6 +4597,17 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
+            UserEvent::NoticePulse => {
+                notice::pulse(self.taskbar.as_ref().is_some_and(|t|t.applied()) && self.activity_anchor().is_some());
+            }
+            UserEvent::Notices(epoch, delta) => {
+                if !notice::current(epoch) || self.activity_anchor().is_none() {return;}
+                let active=self.activity.notice_id();
+                if active.is_some_and(|id|delta.removed.contains(&id)){self.activity.dismiss_all();}
+                if let Some(update)=self.notices.update(epoch,delta,active) {
+                    self.show_activity(event_loop,notice::card(update));
+                }
+            }
             UserEvent::Frame(label) => {
                 if let Some(p) = self.pinned.iter_mut().find(|p| p.panel.live.as_deref() == Some(label.as_str())) {
                     p.panel.on_frame();
@@ -4685,6 +4715,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Icon(key, mips) => {
                 self.requested.remove(&key);
                 if let Some(mips) = mips {
+                    self.activity.icon(&key,&mips);
                     for bar in self.bars.iter_mut().filter(|b| b.dock.icons.wants(&key)) {
                         let layer = bar.dock.icons.assign(&key);
                         bar.renderer.set_icon(layer, &mips);
@@ -5546,6 +5577,23 @@ impl ApplicationHandler<UserEvent> for App {
             else { self.activity.dismiss_all(); }
         }
         self.toast_due = self.toasts.tick(now).into_iter().chain(self.activity.tick(now)).chain(self.reset_toasts.tick(now)).chain(self.automations.reset_due).min();
+        if self.notices.overdue(Duration::from_secs(10)) {
+            notice::failed();
+            self.notices.clear();
+            self.activity.dismiss_all();
+            lucent_core::win32::exit_log("island: queue stalled, returning banners to Windows");
+        } else if !self.notices.valid() || self.activity_anchor().is_none() {
+            self.notices.clear();
+            self.deferred_activity=None;
+            notice::presented();
+            if self.activity.notice_id().is_some(){self.activity.dismiss_all();}
+        } else if !event_loop.exiting() && (self.activity.is_empty() ||
+            (self.activity.notice_id().is_none() && self.notices.overdue(Duration::from_millis(1300)))) {
+            if let Some(item)=self.notices.next(self.lang==Lang::Ru) {self.show_activity(event_loop,notice::card(item));}
+            else if let Some((_,item))=self.deferred_activity.take().filter(|(at,_)|at.elapsed()<Duration::from_secs(6)) {
+                self.show_activity(event_loop,item);
+            }
+        }
         if self.switcher.as_mut().is_some_and(|s| s.tick(now)) {
             self.draw_switcher();
             if let Some(s) = &mut self.switcher {
@@ -5797,6 +5845,10 @@ fn main() {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().expect("event loop");
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
+    if taskbar.is_some() {
+        lucent_core::win32::banners::repair(None);
+        notice::start(proxy.clone(),db.kv_get(notice::KEY).as_deref()==Some("on"));
+    }
     lucent_core::win32::os::set_eco_setting(settings.eco_mode);
     lucent_core::win32::sentinel::set_search_hotkey(settings.search_hotkey);
     shell::start_sentinel(proxy.clone());
@@ -5909,7 +5961,8 @@ fn main() {
         island_item: db_island,
         toasts: toast::Toasts::default(),
         reset_toasts: toast::Toasts::default(),
-        activity: Default::default(), events: Default::default(),
+        activity: Default::default(), events: Default::default(), notices:Default::default(),
+        deferred_activity:None,
         toast_due: None,
         switcher: None,
         win_opened: None,

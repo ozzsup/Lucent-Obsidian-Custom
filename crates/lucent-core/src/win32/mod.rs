@@ -41,6 +41,8 @@ pub mod usb;
 pub mod wifi;
 pub mod admin_keys;
 pub mod notifications;
+pub mod banners;
+pub mod notification_feed;
 pub mod tray_host;
 pub mod win_key;
 pub mod working_set;

@@ -728,6 +728,12 @@ pub fn open_native_start() {
     send(&[(VK_LWIN as u16, 0, false, true), (VK_LWIN as u16, 0, true, true)]);
 }
 
+/// User click on an island notification. Keep the original actionable toast in the center.
+pub fn open_notification_center() {
+    let win = VK_LWIN as u16;
+    send(&[(win, 0, false, true), (0x4e, 0, false, false), (0x4e, 0, true, false), (win, 0, true, true)]);
+}
+
 unsafe fn elevated(process: windows::Win32::Foundation::HANDLE) -> Option<bool> {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};

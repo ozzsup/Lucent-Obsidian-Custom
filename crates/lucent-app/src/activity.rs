@@ -144,6 +144,29 @@ pub fn paint(ui: &mut Ui, r: [f32; 4], spec: &Toast) -> bool {
     let mut left = x + 53.;
     let mut right = x + w - 20.;
     let sub = spec.subtitle.as_deref().unwrap_or_default();
+    if let Some(note) = &spec.notice {
+        let icon = [x + 18., cy - 16., 32., 32.];
+        if note.aumid.is_empty() || note.aumid.contains(['\\','/']) || !ui.loaded_icon(&format!(r"shell:AppsFolder\{}", note.aumid), icon) {
+            ui.glyph(glyph::BELL, 20., x + 34., cy, t.text);
+        }
+        let x1 = x + 63.;
+        let width = w - 111.;
+        let app = if note.app.is_empty() { "Windows" } else { &note.app };
+        let shift = if sub.is_empty() { 9. } else { 0. };
+        ui.label(app, 11., 550, x1, width, cy - 19. + shift, Align::Start, t.muted);
+        ui.label(&spec.title, 14., 650, x1, width, cy + shift, Align::Start, t.text);
+        if !sub.is_empty() {
+            ui.label(sub, 12.5, 450, x1, width, cy + 19., Align::Start, t.text);
+        }
+        if ui.icon_button([x+w-44.,cy-15.,30.,30.], '\u{E711}', 12., t.muted, None) {
+            return true;
+        }
+        if ui.clicked([x,y,w-46.,h]) {
+            lucent_core::win32::win_key::open_notification_center();
+            return true;
+        }
+        return false;
+    }
     if kind == "playing" {
         let media = ui.cx.data.get("media:state");
         let thumb = text(media, "thumbnail");

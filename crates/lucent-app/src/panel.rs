@@ -245,6 +245,11 @@ impl Panel {
         self.dirty = true;
     }
 
+    /// Affirm delivery only after a successful present to a visible window.
+    pub fn presented(&self) -> bool {
+        self.shown && !self.dirty && self.last_scene.is_some() && self.window.is_visible()==Some(true)
+    }
+
     /// Showing a captured desktop (else the flat frosted frame).
     pub fn is_live(&self) -> bool {
         self.inner != [0.0, 0.0, 32.0, 16.0]

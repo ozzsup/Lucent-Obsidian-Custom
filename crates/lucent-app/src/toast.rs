@@ -39,6 +39,9 @@ const RISE: f32 = 16.0;
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Toast {
+    /// Only the local listener can create a native notification, never provider JSON.
+    #[serde(skip)]
+    pub notice: Option<lucent_core::win32::notifications::Note>,
     pub id: String,
     pub title: String,
     pub subtitle: Option<String>,
@@ -75,11 +78,13 @@ impl Toast {
     }
 
     fn width(&self) -> f32 {
+        if self.notice.is_some(){ return 406.; }
         if self.id != crate::activity::ID { return W; }
         match self.kind.as_deref() { Some("playing") => 390., Some("moon" | "sun" | "level") => 244., _ => 316. }
     }
 
     fn height(&self) -> f32 {
+        if self.notice.is_some(){ return 82.; }
         if self.id == crate::activity::ID { return 60.; }
         let sub = if self.subtitle.is_some() { 17.0 } else { 0.0 };
         let row = if self.secondary_label.is_some() { 34.0 } else { 0.0 };
@@ -212,6 +217,15 @@ impl Toasts {
 
     pub fn is_empty(&self) -> bool {
         self.live.is_empty()
+    }
+
+    pub fn notice_id(&self) -> Option<u32> {
+        self.live.iter().find(|l| !l.leaving)?.spec.notice.as_ref().map(|n|n.id)
+    }
+    pub fn icon(&mut self, key:&str, mips:&[Vec<u8>]) {
+        for l in &mut self.live {
+            if l.panel.icons.wants(key) {l.panel.set_icon(key,mips);l.panel.redraw();}
+        }
     }
 
     /// Show `spec`; one with the same id is replaced in place (no duplicate stacking).
@@ -406,6 +420,9 @@ impl Toasts {
         });
         if dismiss {
             l.dismiss();
+        }
+        if spec.notice.is_some() && (dismiss || (l.show>=0.5 && l.panel.presented())) {
+            crate::notice::presented();
         }
         if l.moving() || (l.leaving && !l.gone()) {
             frame.moving = true;

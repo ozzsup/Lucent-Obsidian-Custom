@@ -566,6 +566,13 @@ impl Center {
         if ui.glass_toggle(x + w - 55., cy, tracks) {
             ui.act(Act::TrackAlerts(!tracks));
         }
+        let cy = y + 384.;
+        surface(ui, [x, cy - 26., w, 52.], 15., false);
+        ui.label(tr(cx, "Windows notifications", "Уведомления Windows"), 13.5, 500, x + 15., w - 90., cy, Align::Start, t.text);
+        let windows = crate::notice::enabled();
+        if ui.glass_toggle(x + w - 55., cy, windows) {
+            ui.act(Act::WindowsAlerts(!windows));
+        }
     }
 
     fn action(ui: &mut Ui, x: f32, y: f32, w: f32, label: &str) -> bool {
@@ -913,7 +920,7 @@ impl DockWidget for Center {
                 .map(|i| HEIGHTS[i])
                 .sum::<f32>()
         } else {
-            403.
+            if page == Page::Edit {461.} else {403.}
         }
     }
 }

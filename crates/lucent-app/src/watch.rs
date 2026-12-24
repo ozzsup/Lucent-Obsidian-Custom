@@ -38,6 +38,10 @@ fn allow_edge(reveal: bool, only_max: bool, elsewhere: bool, fullscreen: bool, g
     !game && (only_max || (reveal && (elsewhere || fullscreen)))
 }
 
+fn startup_frame(primary:bool, only_max:bool, fullscreen:bool, game:bool, elapsed:Duration)->bool {
+    primary && only_max && !fullscreen && !game && elapsed < Duration::from_millis(950)
+}
+
 const FULLSCREEN_POLL: Duration = Duration::from_millis(150);
 const EDGE_POLL: Duration = Duration::from_millis(16);
 const TRANSFER_DWELL: Duration = Duration::from_millis(32);
@@ -499,6 +503,7 @@ fn still_covers(hwnd: isize, monitor: RECT) -> bool {
 }
 
 fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receiver<()>, proxy: EventLoopProxy<E>) {
+    let mut startup=None;
     let send = |e: Event| proxy.send_event(e.into()).is_ok();
     let (mut generation, mut per): (u64, Vec<PerDock>) = (u64::MAX, Vec::new());
     let mut monitors = monitor_rects();
@@ -638,7 +643,9 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             // Keep the existing peek through that handoff, even before the
             // opening flyout has published its first hit rectangles.
             let handoff = st.peek && !real && !block_game;
-            if keep {
+            // Present one real frame over a maximized desktop window before hiding
+            // Explorer. Otherwise its work area blocks the first reveal indefinitely.
+            if keep || startup_frame(d.primary,only_max,fullscreen,block_game,startup.get_or_insert(now).elapsed()) {
                 full = false;
             } else if transfer || handoff || (full && allow_edge(reveal, only_max, covered_elsewhere, fullscreen, block_game)) {
                 edge_eligible = true;
@@ -751,6 +758,15 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_frame_only_over_maximized_desktop_on_primary() {
+        assert!(startup_frame(true,true,false,false,Duration::ZERO));
+        assert!(!startup_frame(true,true,false,false,Duration::from_secs(1)));
+        assert!(!startup_frame(true,true,false,true,Duration::ZERO));
+        assert!(!startup_frame(true,true,true,false,Duration::ZERO));
+        assert!(!startup_frame(false,true,false,false,Duration::ZERO));
+    }
 
     #[test]
     fn startup_announces_the_free_screen_even_when_the_game_hides_the_primary() {

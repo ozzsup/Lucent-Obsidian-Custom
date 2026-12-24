@@ -222,6 +222,7 @@ pub enum Act {
     /// The desktop widgets menu: show or remove this widget's desktop card (answered as `desk:toggle`).
     DeskWidget(String),
     TrackAlerts(bool),
+    WindowsAlerts(bool),
     /// « Paramètres du widget »: (instance, key, value) saved in `widget_options`.
     WidgetOption(String, &'static str, String),
     /// Image files dropped on the dock (outside the shelf): each one floats.
@@ -692,6 +693,11 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             })
         }
         Act::TrackAlerts(on) => edit_settings(host, |s| s.automations.track_toast = on),
+        Act::WindowsAlerts(on) => {
+            if host.db().kv_set(crate::notice::KEY, if on {"on"} else {"off"}).is_ok() {
+                crate::notice::enable(on);
+            }
+        }
         Act::WidgetOption(inst, key, v) => edit_settings(host, |s| {
             s.widget_options.entry(inst).or_default().insert(key.into(), v);
         }),

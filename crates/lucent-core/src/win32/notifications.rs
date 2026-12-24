@@ -45,7 +45,7 @@ fn split(mut texts: Vec<String>) -> (String, String) {
     (title, texts.join("\n"))
 }
 
-fn note(n: &UserNotification) -> windows::core::Result<Note> {
+pub(super) fn note(n: &UserNotification) -> windows::core::Result<Note> {
     let texts = (|| -> windows::core::Result<Vec<String>> {
         let binding = n.Notification()?.Visual()?.GetBinding(&KnownNotificationBindings::ToastGeneric()?)?;
         binding.GetTextElements()?.into_iter().map(|t| Ok(t.Text()?.to_string())).collect()
