@@ -1071,6 +1071,17 @@ impl Bar {
     }
 
     fn hide(&mut self) {
+        // A hidden overlay stops drawing. A pending flyout fade would never
+        // finish, leaving its focus, large hit rectangle and reveal hold live.
+        if self.dock.widgets.flyout.as_ref().is_some_and(|f| f.closing) {
+            self.dock.widgets.flyout = None;
+        }
+        if self.focused {
+            self.focused = false;
+            self.focus_at = None;
+            self.shared.keyboard.store(false, Ordering::Relaxed);
+            overlay::set_focusable(self.hwnd, false);
+        }
         self.shown = false;
         self.card_area = None;
         self.card_origin = None;
@@ -1322,8 +1333,13 @@ impl Bar {
         });
         if self.card_area.is_none() || !self.live() || !dxgi_capture::projects_backdrop() {
             if self.card_origin.take().is_some() { self.renderer.clear_card_source(); }
-        } else if opening && let Some(area)=self.card_area {
+        } else if opening && let Some(mut area)=self.card_area {
             let m=self.monitor_rect;
+            // The input opens short, then expands downwards. Capture enough
+            // clean background once, before the first result is presented.
+            if self.dock.widgets.quick_open() {
+                area.bottom = area.bottom.max(area.top + (520. * self.scale) as i32);
+            }
             let fit=RECT{left:(area.left-32).max(m.left), top:(area.top-32).max(m.top),
                 right:(area.right+32).min(m.right), bottom:(area.bottom+32).min(m.bottom)};
             if let Some(plate)=backplate::Plate::read(fit) {
@@ -2482,22 +2498,24 @@ impl App {
 
     /// Opt-in Alt+Space hotkey (`searchHotkey`): toggles Lucent search on the screen under the cursor.
     fn on_search_hotkey(&mut self) {
-        let open: Vec<usize> = (0..self.bars.len()).filter(|&i| self.bars[i].dock.search_open()).collect();
+        if !self.settings.search_hotkey || self.gaming.is_some() { return; }
+        let open: Vec<usize> = (0..self.bars.len()).filter(|&i| self.bars[i].dock.widgets.quick_open()).collect();
         if open.is_empty() {
             let idx = self.bar_under_cursor();
             let Some(bar) = self.bars.get_mut(idx) else { return };
-            bar.dock.toggle_search();
+            bar.dock.toggle_quick();
             bar.auto_hidden = false;
             bar.dock.set_hidden(false);
             bar.peek = bar.full;
             bar.sync_hit(idx, &self.watch);
             self.watch.update(idx, |d| d.revealed = true);
             bar.redraw();
+            self.sync_dock_visibility();
             return;
         }
         for i in open {
             let bar = &mut self.bars[i];
-            bar.dock.toggle_search();
+            bar.dock.toggle_quick();
             bar.sync_hit(i, &self.watch);
             bar.redraw();
         }
@@ -2838,7 +2856,7 @@ impl App {
     fn sync_dock_visibility(&mut self) {
         let primary_edge = self.bars.first_mut().is_some_and(|b| std::mem::take(&mut b.edge_request));
         let winner = select_dock(primary_edge, self.bars.iter().map(|bar| {
-            let interacting = bar.dock.win_target_open() || bar.dock.search_open()
+            let interacting = bar.dock.win_target_open() || bar.dock.search_open() || bar.dock.widgets.quick_open()
                 || (bar.shown && bar.dock.holds_pointer())
                 || (self.tray_preview && bar.dock.widgets.open_widget_id() == Some("hidden-tray"));
             (bar.eligible(), interacting)
@@ -2887,7 +2905,9 @@ impl App {
                 let Some(bar) = self.bars.get_mut(i).filter(|b| b.hwnd.0 as isize == hwnd) else { return };
                 bar.watch_ready = true;
                 bar.full = full;
-                if full {
+                if full && bar.dock.widgets.quick_open() && self.gaming.is_none() && overlay::has_keyboard(bar.hwnd) {
+                    bar.peek = true;
+                } else if full {
                     bar.dock.dismiss();
                     bar.peek = false;
                     bar.dock.begin_edge_reveal(true);
@@ -2907,6 +2927,10 @@ impl App {
             }
             watch::Event::AutoHide(i, effect) => {
                 let Some(bar) = self.bars.get_mut(i) else { return };
+                if bar.dock.widgets.quick_open() && overlay::has_keyboard(bar.hwnd) {
+                    self.watch.update(i, |d| d.revealed = true);
+                    return;
+                }
                 match effect {
                     AutoHideEffect::StartHide => bar.dock.set_hidden(true),
                     AutoHideEffect::FinishHide => bar.auto_hidden = true,
@@ -2923,6 +2947,7 @@ impl App {
             }
             watch::Event::ReleaseHolds(i) => {
                 let Some(bar) = self.bars.get_mut(i) else { return };
+                if bar.dock.widgets.quick_open() && overlay::has_keyboard(bar.hwnd) { return; }
                 lucent_core::win32::exit_log(&format!("lucent-obsidian: dock {i} was held open, released"));
                 bar.dock.dismiss();
                 bar.sync_hit(i, &self.watch);
@@ -4351,6 +4376,15 @@ impl App {
         Some(toast::Anchor {center_x: (area.left+area.right)/2, edge_y:y, up:false, scale:bar.scale})
     }
 
+    fn timer_notice(&mut self, event_loop:&ActiveEventLoop, title:&str, duration:u64) {
+        let item = toast::Toast::new(activity::ID, "timer", title, None).lasting(duration);
+        if activity::enabled(&self.settings) {
+            self.show_activity(event_loop, item);
+        } else {
+            self.toast(event_loop, item);
+        }
+    }
+
     fn show_activity(&mut self, event_loop:&ActiveEventLoop, spec:toast::Toast) {
         let Some(anchor)=self.activity_anchor() else {return};
         let exclude = self.panels_excluded();
@@ -5212,6 +5246,18 @@ impl ApplicationHandler<UserEvent> for App {
                             self.set_start_pin_color(&target, &color);
                             continue;
                         }
+                        Act::QuickTimer(seconds) => {
+                            widgets::quick::set(seconds);
+                            let ru = self.lang == Lang::Ru;
+                            let label = if seconds == 0 {
+                                if ru { "Таймер отменён".into() } else { "Timer cancelled".into() }
+                            } else {
+                                let clock = widgets::quick::clock(seconds.into());
+                                if ru { format!("Таймер  ·  {clock}") } else { format!("Timer  ·  {clock}") }
+                            };
+                            self.timer_notice(event_loop, &label, 2300);
+                            continue;
+                        }
                         Act::Toast(t) => {
                             self.toast(event_loop, t);
                             continue;
@@ -5608,7 +5654,31 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let save = self.island.as_ref().and_then(|is| is.save_at);
         let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.island_wake).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.look_due.filter(|_| self.settings.auto_theme != "off" || self.settings.accent_windows)).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
-        let next = next.into_iter().chain(self.ambiance.due()).chain(self.ambient_cover_due).min();
+        // A timer has its own deadline. Never place an alarm behind a held
+        // Windows notification in the transient, replaceable activity slot.
+        let timer = widgets::quick::deadline().and_then(|due| {
+            if due > now { return Some(due); }
+            if event_loop.exiting() { return None; }
+            let island = activity::enabled(&self.settings);
+            let anchor = if island {
+                self.activity_anchor().filter(|_| self.activity.is_empty())
+            } else {
+                self.toast_anchor().filter(|_| self.gaming.is_none() && !self.settings.do_not_disturb
+                    && self.bars.first().is_some_and(|b| !self.video_screens.contains(&b.monitor_rect)))
+            };
+            if let Some(anchor) = anchor {
+                let exclude = self.panels_excluded();
+                let title = if self.lang == Lang::Ru { "Время вышло" } else { "Time is up" };
+                let card = toast::Toast::new(activity::ID, "timer", title, None).lasting(8000);
+                let surface = if island { &mut self.activity } else { &mut self.toasts };
+                if surface.push(event_loop, &mut self.gpus, card, anchor, self.lang, exclude).is_ok() {
+                    widgets::quick::set(0);
+                    return None;
+                }
+            }
+            Some(now + Duration::from_secs(1))
+        });
+        let next = next.into_iter().chain(timer).chain(self.ambiance.due()).chain(self.ambient_cover_due).min();
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }

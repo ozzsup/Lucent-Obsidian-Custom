@@ -6,7 +6,7 @@
 use lucent_render::Hover;
 
 /// Envelope / radius / Y easing rate, 1/s (settles in ~0.22 s, no overshoot).
-const SPRING: f32 = 18.0;
+const SPRING: f32 = 34.0;
 /// Angular frequency of the cursor spring, rad/s (~45 px lag at a fast 1000 px/s swipe).
 const GLASS_OMEGA: f32 = 45.0;
 
@@ -21,6 +21,8 @@ pub fn spring_step(x: f32, v: f32, target: f32, omega: f32, dt: f32) -> (f32, f3
 #[derive(Default)]
 pub struct Droplet {
     glass: f32,
+    lift_velocity: f32,
+    radius_velocity: f32,
     x: f32,
     vel: f32,
     y: f32,
@@ -38,25 +40,36 @@ impl Droplet {
     /// still moving.
     pub fn step(&mut self, dt: f32, cursor: (f32, f32), inside: bool, pill_h: f32, strip_radius: Option<f32>) -> bool {
         let dt = dt.clamp(0.0, 0.05);
-        let k = 1.0 - (-dt * SPRING).exp();
+        let k = 1.0 - (-dt * 22.).exp();
         let target = if inside { 1.0 } else { 0.0 };
-        let radius_target = strip_radius.unwrap_or(pill_h * 0.6);
-        // Entering from rest: start under the cursor instead of sweeping in from afar. (magnify.ts tests this after
-        // the envelope grew, so at 60 Hz it never fired; checked before, as its comment intends.)
-        let from_rest = self.glass < 0.02 && target > 0.0;
-        self.glass += (target - self.glass) * k;
-        self.radius += (radius_target - self.radius) * k;
-        let mut moving = (target - self.glass).abs() > 0.003 || (radius_target - self.radius).abs() > 0.05;
-        // Entering from rest, or fully off: sit under the cursor (an invisible spring chase would keep redrawing).
-        if from_rest || (self.glass < 0.003 && target == 0.0) {
-            (self.x, self.vel) = (cursor.0, 0.0);
-        } else {
-            (self.x, self.vel) = spring_step(self.x, self.vel, cursor.0, GLASS_OMEGA, dt);
+        let radius_target = if inside { strip_radius.unwrap_or(pill_h * 0.6) } else { self.radius };
+        let from_rest = self.glass < 0.02 && inside;
+        (self.glass, self.lift_velocity) = spring_step(self.glass, self.lift_velocity, target,
+            if inside { SPRING + 5. } else { SPRING }, dt);
+        if !inside && self.glass < 0.003 && self.lift_velocity.abs() < 0.12 {
+            *self = Self::new(pill_h);
+            return false;
         }
+        // A monitor handoff or a remote pointer jump is not a swipe.
+        let jump = inside && (cursor.0 - self.x).abs() > (pill_h * 5.).max(230.);
+        if from_rest || jump {
+            (self.radius, self.radius_velocity) = (radius_target, 0.);
+            (self.x, self.vel) = (cursor.0, 0.0);
+        } else if inside {
+            (self.radius, self.radius_velocity) = spring_step(self.radius, self.radius_velocity, radius_target, SPRING, dt);
+            (self.x, self.vel) = spring_step(self.x, self.vel, cursor.0, GLASS_OMEGA, dt);
+        } else {
+            // Let go at the last contact point. Outside coordinates can be sentinels.
+            self.vel *= (-24. * dt).exp();
+            self.radius_velocity = 0.;
+        }
+        let mut moving = (target - self.glass).abs() > 0.003 || self.lift_velocity.abs() > 0.12
+            || (radius_target - self.radius).abs() > 0.05 || self.radius_velocity.abs() > 2.;
         moving |= self.vel.abs() > 2.0;
         let lift_dir = -1.0;
         let half = (pill_h / 2.0).max(1.0);
         let gy = (((cursor.1 - half) / half) * lift_dir).clamp(-1.0, 1.0);
+        let gy = if inside { gy } else { self.y };
         self.y += (gy - self.y) * k;
         moving |= (gy - self.y).abs() > 0.003;
         moving
@@ -70,6 +83,23 @@ impl Droplet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glass_tracks_real_contact_and_does_not_chase_a_monitor_jump() {
+        for hz in [30., 60., 144., 240.] {
+            let mut d = Droplet::new(54.);
+            for _ in 0..hz as usize {
+                d.step(1./hz, (100.,27.), true,54.,Some(30.));
+            }
+            d.step(1./hz, (-10000.,-10000.),false,54.,None);
+            assert!((d.hover().x - 100.).abs() < 0.05);
+            d.step(1./hz, (1100.,27.),true,54.,None);
+            assert_eq!(d.hover().x,1100.);
+            assert_eq!(d.hover().vel,0.);
+            for _ in 0..hz as usize { d.step(1./hz, (-10000.,0.),false,54.,None); }
+            assert_eq!(d.hover().active,0.);
+        }
+    }
 
     #[test]
     fn the_spring_never_overshoots_and_settles() {

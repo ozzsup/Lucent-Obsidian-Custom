@@ -2047,11 +2047,11 @@ impl Dock {
         let strip: Vec<(f32, f32)> = slots.iter().map(|&(i, _, w)| (pill[2] / 2.0 + self.pos.get(&self.key(Node::App(i))).copied().unwrap_or(0.0) - w / 2.0, w)).collect();
         let bulge = if self.settings.glass_bulge { magnify::GLASS_BULGE } else { 0.0 };
         let cap = magnify::max_icon_scale(self.size.height / 2.0, self.size.icon / 2.0, 0.0, self.size.height, bulge, magnify::MAG_LIFT);
-        let km = 1.0 - (-dt * magnify::SPRING).exp();
+        let reduced = crate::motion::reduced();
         let calm = self.drag.is_none() && self.pin_slot.is_none() && self.wdrag.is_none() && self.menu.is_none();
         let app_view = self.strip_window(0);
         let over_apps = over && app_view.is_none_or(|(x, w)| self.cursor.0 >= x && self.cursor.0 <= x + w);
-        let mut st = self.mag.step(km, &strip, cx, over_apps && calm && !crate::motion::reduced() && !self.side(), cap, self.settings.icon_magnify_in_place);
+        let mut st = self.mag.step(dt, &strip, cx, over_apps && calm && !reduced && !self.side(), cap, self.settings.icon_magnify_in_place);
         if !self.settings.icon_magnify {
             // « Icons grow on hover » off: the icons stay put, the name label and the droplet still follow the cursor.
             st.slots.fill(SlotMotion { shift: 0.0, scale: 1.0, lift: 0.0 });
@@ -2063,7 +2063,7 @@ impl Dock {
         // The droplet swells toward the screen centre: a top dock's cursor is mirrored.
         let cy = if self.top() { pill[3] - cy } else { cy };
         let radius = st.radius.or_else(|| self.bulge_radius(self.cursor));
-        moving |= self.droplet.step(dt, (cx, cy), over && !self.side(), self.size.height, radius);
+        moving |= self.droplet.step(dt, (cx, cy), over && !reduced && !self.side(), self.size.height, radius);
 
         // Window preview card: after `DELAY` on an app icon with windows, at once when moving from one card's icon to
         // another; closed once the pointer leaves the icon, the bridge and the card.
@@ -2217,6 +2217,9 @@ impl Dock {
         if let Some(node) = self.layout.get(Node::Start) {
             let r = self.rect_of(&Key::Start, node.w);
             self.widgets.set_menu_anchor(r);
+        }
+        if self.widgets.flyout.is_some() {
+            self.widgets.set_quick_anchor(self.window, self.max_room + self.compact_height(), self.top());
         }
         // A free dock: the flyouts open in the capsule's direction, the saved snap edge untouched.
         let free_settings = (self.widgets.flyout.is_some() && self.free_position() && self.top() != self.settings.top()).then(|| {
@@ -3336,7 +3339,14 @@ impl Dock {
         if self.widgets.has_search() { self.widgets.search_open() } else { self.widgets.menu_open() }
     }
 
-    /// Open or close Lucent search (Alt+Space): uses the Search widget when present, else falls back to Start.
+    /// Dedicated Alt+Space launcher, independent of the Win key and the strip.
+    pub fn toggle_quick(&mut self) {
+        self.close_preview();
+        self.menu = None;
+        self.widgets.toggle_quick();
+    }
+
+    /// Open the optional Search tile or Start for the configured Win key.
     pub fn toggle_search(&mut self) -> bool {
         self.close_preview();
         self.menu = None;
@@ -3359,6 +3369,7 @@ impl Dock {
     }
 
     /// Escape, or a click in another window.
+    #[track_caller]
     pub fn dismiss(&mut self) -> bool {
         self.press = None;
         self.drag = None;
@@ -5041,6 +5052,23 @@ mod tests {
             d.app_vol_wheel = None;
             assert!(d.app_volume("b", 1.0));
             assert_eq!(d.app_vol.as_ref().map(|x| (x.0, x.1)), Some((42, 50.0 + step as f64)));
+        }
+    }
+
+    #[test]
+    fn quick_search_never_needs_or_adds_a_tile_and_does_not_replace_start() {
+        let mut d = Dock::new(Settings::default(), Lang::Ru);
+        for layout in [vec![], vec![widgets::Item {instance:"s".into(),widget:"search".into(),span:widgets::Span::One}]] {
+            d.reload_layout(layout);
+            let tiles = d.widgets.items.len();
+            d.toggle_quick();
+            assert!(d.widgets.quick_open() && d.widgets.wants_focus());
+            assert!(!d.widgets.menu_open() && !d.widgets.search_open());
+            d.toggle_quick();
+            assert!(!d.widgets.quick_open());
+            assert_eq!(tiles, d.widgets.items.len());
+            assert!(d.toggle_start());
+            assert!(d.widgets.menu_open());
         }
     }
 

@@ -121,6 +121,10 @@ fn best(entries: &[Entry], q: &str, limit: usize) -> Vec<FileHit> {
 
 /// The best `limit` files and folders whose name contains the query (3 letters at least). Empty while the first
 /// index is still being built.
+pub fn building() -> bool {
+    INDEX.lock().is_ok_and(|index| index.building)
+}
+
 pub fn search(query: &str, limit: usize) -> Vec<FileHit> {
     let q = fold(query.trim());
     if q.chars().count() < 3 {
@@ -129,7 +133,9 @@ pub fn search(query: &str, limit: usize) -> Vec<FileHit> {
     let Ok(mut i) = INDEX.lock() else { return Vec::new() };
     if !i.building && i.built.is_none_or(|t| t.elapsed() > FRESH) {
         i.building = true;
-        let _ = std::thread::Builder::new().name("lucent-files".into()).spawn(build);
+        if std::thread::Builder::new().name("lucent-files".into()).spawn(build).is_err() {
+            i.building = false;
+        }
     }
     best(&i.entries, &q, limit)
 }

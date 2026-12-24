@@ -233,6 +233,7 @@ pub fn paint(ui: &mut Ui, r: [f32; 4], spec: &Toast) -> bool {
             "battery" => '\u{EBA0}',
             "output" => '\u{E7F6}',
             "download" => glyph::DOWNLOAD,
+            "timer" => glyph::TIMER,
             "level" => crate::widgets::audio::speaker(num(audio, "volume").unwrap_or(0.), muted),
             _ => '\u{E916}',
         };

@@ -15,6 +15,7 @@ use super::answer::{self, Answer};
 use super::data::{flag, list, text};
 use super::caret::{self, Caret};
 use super::say::{self, Say};
+use super::quick;
 use super::ui::{KeyIn, RED, Ui, glyph};
 use super::{Act, Cx, DockWidget, Need, Span, span_width};
 use crate::dock::{Button, Measure};
@@ -201,6 +202,9 @@ impl History {
 
 #[derive(Default)]
 pub(super) struct Search {
+    quick: bool,
+    pending_enter: Option<std::time::Instant>,
+    last_request: Option<std::time::Instant>,
     pub(super) query: String,
     caret: Caret,
     selected: usize,
@@ -217,7 +221,11 @@ pub(super) struct Search {
     seen: Option<std::time::Instant>,
 }
 
-/// Pinned in the Start menu's grid (`dock:pins` is that list; `path` is the target).
+pub(super) fn quick() -> Box<dyn DockWidget> {
+    Box::new(Search { quick: true, compact: true, ..Search::default() })
+}
+
+/// Pinned in the Start menu's grid.
 fn is_pinned(cx: &Cx, target: &str) -> bool {
     cx.data.get("dock:pins").as_array().is_some_and(|l| l.iter().any(|p| text(p, "path").eq_ignore_ascii_case(target)))
 }
@@ -227,6 +235,13 @@ impl Search {
         let q = self.query.trim();
         if q.is_empty() {
             return Vec::new();
+        }
+        if self.quick {
+            let ru = cx.lang == i18n::Lang::Ru;
+            if let Some(cmd) = quick::command(q,ru) { return vec![Item::Say(cmd)]; }
+            if matches!(q.to_lowercase().as_str(), "подсветка"|"nightshift"|"lights") {
+                return ["день","ночь"].into_iter().filter_map(|s| quick::command(s,ru).map(Item::Say)).collect();
+            }
         }
         let r = cx.data.get("search");
         // Results for another query (still typing) are not shown.
@@ -241,7 +256,9 @@ impl Search {
         let rates: Option<std::collections::HashMap<String, f64>> = serde_json::from_value(cx.data.get("rates").clone()).ok();
         let answers = answer::answers(q, cx.lang, chrono::Utc::now(), rates.as_ref());
         // A setting both understood is listed once.
-        let says: Vec<Say> = say::rows(q, cx.lang).into_iter().filter(|s| !answers.iter().any(|a| matches!(a, Answer::Tweak { tweak, .. } if s.act == Act::Tweak(tweak.clone())))).collect();
+        let says: Vec<Say> = say::rows(q, cx.lang).into_iter()
+            .filter(|s| !self.quick || !matches!(&s.act, Act::Open(url) if url.starts_with("https://") || url.starts_with("http://")))
+            .filter(|s| !answers.iter().any(|a| matches!(a, Answer::Tweak { tweak, .. } if s.act == Act::Tweak(tweak.clone())))).collect();
         let said = |c: Cmd| says.iter().any(|s| s.act == c.act());
         let actions: Vec<Item> = ACTIONS.iter().enumerate().filter(|(_, a)| matches_word(q, a.3) && !said(a.0)).map(|(i, _)| Item::Action(i)).collect();
         let mut out: Vec<Item> = says.into_iter().map(Item::Say).collect();
@@ -282,14 +299,15 @@ impl Search {
         let files: &[Value] = if fresh { list(r, "files") } else { &[] };
         out.extend(files.iter().map(|h| Item::File { name: text(h, "name").into(), path: text(h, "path").into(), is_dir: flag(h, "isDir") }));
         // Widgets work right inside search: « weather » offers to put the weather on the dock.
-        if q.chars().count() >= 3 {
+        if !self.quick && q.chars().count() >= 3 {
             out.extend(crate::picker::search(q, None, cx.lang, &cx.settings.disabled_modules).into_iter().take(2).map(|d| Item::Widget(d.id)));
         }
         out.extend(actions);
-        if looks_like_url(q) {
+        if looks_like_url(q) && (!self.quick || explicit_url(q)) {
             out.push(Item::Url(q.to_string()));
         }
-        out.push(Item::Web(q.to_string()));
+        // A launcher Enter should never send arbitrary local queries to the web.
+        if !self.quick { out.push(Item::Web(q.to_string())); }
         out
     }
 
@@ -387,7 +405,13 @@ impl Search {
             }
             Item::Say(s) => {
                 let title = if is_armed { cx.tf("palette.confirm", &[("action", &s.title)]) } else { s.title.clone() };
-                (title, cx.t("palette.command").into(), Some('\u{E945}'))
+                let icon = match s.act {
+                    Act::QuickTimer(_) => glyph::TIMER,
+                    Act::QuickLight(true) => glyph::MOON,
+                    Act::QuickLight(false) => glyph::SUN,
+                    _ => '\u{E945}',
+                };
+                (title, cx.t("palette.command").into(), Some(icon))
             }
             Item::Answer(Answer::Value { title, sub, .. }) => (title.clone(), sub.clone(), Some('\u{E8EF}')),
             Item::Answer(Answer::Tweak { title, sub, .. }) => (title.clone(), sub.clone(), Some('\u{E790}')),
@@ -514,6 +538,9 @@ impl Search {
 
     pub(super) fn set_query(&mut self, ui: &mut Ui, q: String) {
         self.query = q;
+        self.pending_enter = None;
+        self.last_request = Some(std::time::Instant::now());
+        if self.quick { ui.scroll_to(1,0.); }
         self.selected = 0;
         self.armed = None;
         self.picked = None;
@@ -527,6 +554,10 @@ impl Search {
         }
         ui.moving = true;
     }
+}
+
+fn explicit_url(q:&str) -> bool {
+    q.starts_with("https://") || q.starts_with("http://")
 }
 
 impl DockWidget for Search {
@@ -607,11 +638,12 @@ impl DockWidget for Search {
     }
 
     fn flyout_width(&self, _cx: &Cx) -> Option<f32> {
-        Some(380.0)
+        Some(if self.quick { 620. } else { 380. })
     }
 
     fn opened(&mut self, acts: &mut Vec<Act>) {
-        if self.seen.is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
+        self.pending_enter = None;
+        if self.quick || self.seen.is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
             self.query.clear();
             self.caret = Caret::default();
         }
@@ -627,8 +659,25 @@ impl DockWidget for Search {
     fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
         let cx = ui.cx;
         self.seen = Some(std::time::Instant::now());
+        let ru = cx.lang == i18n::Lang::Ru;
+        let result = cx.data.get("search");
+        let fresh = text(result,"query") == self.query;
+        let mut keys = ui.keys();
+        if !keys.is_empty() { self.pending_enter = None; }
+        if let Some(sent) = self.pending_enter {
+            if sent.elapsed().as_millis() > 900 {
+                self.pending_enter = None;
+            } else if fresh {
+                self.pending_enter = None;
+                // A late response may only launch a matching local app.
+                if matches!(self.items(cx).first(),Some(Item::App{..})) {
+                    keys.push(KeyIn::Enter);
+                }
+            }
+        }
+        let mut navigate = false;
         // Keys first: the rows below show their result this frame.
-        for k in ui.keys() {
+        for k in keys {
             let items = self.items(cx);
             let mut q = self.query.clone();
             if self.caret.key(&mut q, &k) {
@@ -642,10 +691,12 @@ impl DockWidget for Search {
             }
             match k {
                 KeyIn::Down if !items.is_empty() => {
+                    navigate = true;
                     self.selected = (self.selected + 1) % items.len();
                     self.armed = None;
                 }
                 KeyIn::Up if !items.is_empty() => {
+                    navigate = true;
                     self.selected = (self.selected + items.len() - 1) % items.len();
                     self.armed = None;
                 }
@@ -658,6 +709,11 @@ impl DockWidget for Search {
                     }
                 }
                 KeyIn::Enter => {
+                    if self.quick && items.is_empty() && !self.query.trim().is_empty()
+                        && text(result,"query") != self.query {
+                        self.pending_enter = Some(std::time::Instant::now());
+                        continue;
+                    }
                     if let Some(item) = items.get(self.selected.min(items.len().saturating_sub(1))).cloned() {
                         if self.run(ui, &item) {
                             self.query.clear();
@@ -679,7 +735,23 @@ impl DockWidget for Search {
         let (font, small) = (cx.size.font, cx.size.small);
         let mut y = r[1];
         // The input row: the 1x1 tile has none of its own (wider tiles type in the tile).
-        if self.compact {
+        if self.quick {
+            let (x,w)=(r[0],r[2]);
+            let cy = y + 23.;
+            ui.glyph(glyph::SEARCH,21.,x+21.,cy,muted_c);
+            let placeholder = if ru { "Приложения, файлы и команды" } else { "Apps, files and commands" };
+            if self.query.is_empty() {
+                ui.label(placeholder,19.,430,x+49.,w-114.,cy,Align::Start,muted_c);
+            }
+            ui.edit_line([x+47.,y,w-109.,46.], &self.query, "", Some(&mut self.caret), 20.);
+            let esc = [x+w-50.,cy-12.,43.,24.];
+            ui.quad(lucent_render::Quad::new(esc[0],esc[1],43.,24.,cx.theme.track).radius(7.));
+            ui.label("Esc",12.,550,esc[0],43.,cy,Align::Center,muted_c);
+            if ui.clicked(esc) { ui.close_flyout = true; }
+            y += 52.;
+            ui.quad(lucent_render::Quad::new(x+6.,y,w-12.,1.,with_alpha(cx.theme.text,0.12)));
+            y += 8.;
+        } else if self.compact {
             ui.text_field([r[0], y, r[2], 34.0], &self.query, cx.t("search.placeholder"), Some(&mut self.caret), font);
             y += 40.0;
         }
@@ -689,18 +761,62 @@ impl DockWidget for Search {
         }
         let items = self.items(cx);
         let q = self.query.trim().to_string();
+        if self.quick && q.is_empty() {
+            let samples = if ru {["таймер 10 мин","подсветка","125 × 4"]} else {["timer 10 min","lights","125 × 4"]};
+            let remain = quick::remaining();
+            if remain.is_some() {ui.wake_in(0.5);}
+            let cw = (r[2] - 12.)/3.;
+            for (i,s) in samples.into_iter().enumerate() {
+                let rect = [r[0]+i as f32*(cw+6.),y,cw,34.];
+                let mut title = s.to_string();
+                let mut query = s.replace('×',"*");
+                if i==0 && let Some(n)=remain {
+                    title = format!("{}  ·  {}", if ru {"Отменить"} else {"Cancel"},quick::clock(n));
+                    query = "timer stop".into();
+                }
+                let glyph = [glyph::TIMER,glyph::MOON,'\u{E8EF}'][i];
+                ui.glyph(glyph,14.,rect[0]+19.,y+17.,muted_c);
+                ui.label(&title,13.,500,rect[0]+35.,cw-40.,y+17.,Align::Start,muted_c);
+                if ui.row(rect) {
+                    self.caret=Caret::default();
+                    self.set_query(ui,query);
+                }
+            }
+            return y+34.-r[1];
+        }
+        let indexing = self.quick && text(result,"query")==self.query && flag(result,"indexing");
+        if indexing {
+            if self.last_request.is_none_or(|t| t.elapsed().as_millis()>=350) {
+                self.last_request=Some(std::time::Instant::now());
+                ui.act(Act::Search(self.query.clone()));
+            }
+            ui.wake_in(0.36);
+        }
         if q.is_empty() {
             ui.label(cx.t("search.hint"), small, 400, r[0], r[2], y + 8.0, Align::Start, faint);
             return y + 16.0 - r[1];
         }
         let looks_path = looks_like_path(&q);
         let none = if looks_path { items.is_empty() } else { items.iter().all(|i| matches!(i, Item::Web(_) | Item::Url(_) | Item::Action(_) | Item::Answer(_) | Item::Say(_) | Item::Widget(_))) };
-        if none && text(cx.data.get("search"), "query") == self.query {
+        if self.quick && items.is_empty() {
+            let msg = match (fresh && !indexing, ru) {
+                (true,true) => "Ничего не найдено",
+                (false,true) => "Поиск…",
+                (true,false) => "No results",
+                (false,false) => "Searching…",
+            };
+            ui.label(msg,13.,450,r[0]+12.,r[2]-22.,y+16.,Align::Start,muted_c);
+            return y+32.-r[1];
+        }
+        if !self.quick && none && text(cx.data.get("search"), "query") == self.query {
             ui.label(cx.t(if looks_path { "search.noPath" } else { "search.noResults" }), small, 400, r[0], r[2], y + 10.0, Align::Start, muted_c);
             y += 24.0;
         }
         self.selected = self.selected.min(items.len().saturating_sub(1));
-        let row_h = 40.0;
+        let row_h = if self.quick { 48. } else { 40. };
+        if navigate && self.quick {
+            ui.scroll_to(1, self.selected.saturating_sub(6) as f32 * row_h);
+        }
         let list_h = (items.len() as f32 * row_h).min(row_h * 8.0);
         let mut clicked = None;
         let mut right_clicked = None;
@@ -734,6 +850,16 @@ impl DockWidget for Search {
             }
         }
         y += list_h + 6.0;
+        if self.quick {
+            let action = match items.get(self.selected) {
+                Some(Item::Answer(Answer::Value{..})) => if ru {"Скопировать"} else {"Copy"},
+                Some(Item::Say(_)|Item::Action(_)|Item::Answer(Answer::Tweak{..})) => if ru {"Выполнить"} else {"Run"},
+                _ => if ru {"Открыть"} else {"Open"},
+            };
+            let hint = format!("↑ ↓   {}       Enter   {action}", if ru {"Выбор"} else {"Select"});
+            ui.label(&hint,12.,450,r[0]+12.,r[2]-24.,y+11.,Align::Start,muted_c);
+            return y+22.-r[1];
+        }
         if let Some(target) = items.get(self.selected).and_then(admin_target) {
             let label = lucent_core::i18n::bi(cx.lang, "Ctrl + Maj + Entrée", "Ctrl + Shift + Enter");
             ui.label(label, small, 400, ui.at(r, 0.0, 126.0), 126.0, y + 13.0, Align::Start, muted_c);
@@ -789,6 +915,14 @@ mod tests {
         }
         assert_eq!(admin_target(&Item::Web("cmd".into())), None);
         assert_eq!(admin_target(&Item::File { name:"cmd".into(), path:r"C:\Downloads\cmd.exe".into(), is_dir:false }), None);
+    }
+
+    #[test]
+    fn quick_local_filename_is_not_a_browser_target() {
+        for q in ["budget.xlsx", "notes.txt", "www.local", "archive.tar.gz"] {
+            assert!(looks_like_url(q) && !explicit_url(q));
+        }
+        assert!(explicit_url("https://example.com"));
     }
 
     #[test]

@@ -10,7 +10,8 @@ pub const MAG_LIFT: f32 = 4.0;
 /// How far the glass capsule swells over the hovered icon (px, toward the screen centre).
 pub const GLASS_BULGE: f32 = 15.0;
 /// Envelope / scale easing rate, 1/s (settles in ~0.22 s, no overshoot).
-pub const SPRING: f32 = 18.0;
+const RISE: f32 = 43.0;
+const RELEASE: f32 = 33.0;
 
 /// Profile value at a (fractional) slot distance; cosine-eased between the key points.
 pub fn magnify_scale(distance_in_slots: f32) -> f32 {
@@ -110,7 +111,7 @@ pub struct SlotMotion {
 /// The magnifier's springs for one icon strip.
 #[derive(Default)]
 pub struct Magnifier {
-    weight: f32,
+    velocities: Vec<f32>,
     scales: Vec<f32>,
 }
 
@@ -126,9 +127,9 @@ pub struct Step {
 
 impl Magnifier {
     /// `slots`: resting `(left, width)` in screen order, pill-local px; `cursor_x`: pill-local; `inside`: over the
-    /// dock; `cap(center_x) -> max scale`. `k` = 1 − exp(−dt · SPRING). `in_place`: each icon grows in its own slot,
+    /// dock. Time is in seconds. In place each icon grows in its own slot,
     /// nothing slides sideways.
-    pub fn step(&mut self, k: f32, slots: &[(f32, f32)], cursor_x: f32, inside: bool, cap: f32, in_place: bool) -> Step {
+    pub fn step(&mut self, dt: f32, slots: &[(f32, f32)], cursor_x: f32, inside: bool, cap: f32, in_place: bool) -> Step {
         let n = slots.len();
         // The icons' springs cross while the strip mirrors (a live switch to Arabic) or a dragged icon passes the
         // last one: no magnification until they are back in screen order (`clamp(left, right)` panicked).
@@ -138,24 +139,28 @@ impl Magnifier {
         }
         if self.scales.len() != n {
             self.scales = vec![1.0; n];
+            self.velocities = vec![0.0; n];
         }
         let mut moving = false;
         let (left, right) = if n > 0 { (slots[0].0, slots[n - 1].0 + slots[n - 1].1) } else { (0.0, 0.0) };
         let slot = if n > 0 { (right - left) / n as f32 } else { 0.0 };
         let over = n > 0 && inside && cursor_x >= left - slot * 0.25 && cursor_x <= right + slot * 0.25;
-        let w_target = if over { 1.0 } else { 0.0 };
-        self.weight += (w_target - self.weight) * k;
-        if (w_target - self.weight).abs() > 0.002 {
-            moving = true;
-        }
+        let dt = dt.clamp(0.,0.05);
         let cx = cursor_x.clamp(left, right);
         for (i, &(l, w)) in slots.iter().enumerate() {
             let distance = (cx - (l + w / 2.0)) / slot.max(1.0);
             let profile = if in_place { bell_scale(distance) } else { magnify_scale(distance) };
-            let target = 1.0 + (profile.min(cap) - 1.0) * self.weight;
-            self.scales[i] += (target - self.scales[i]) * k;
-            if (target - self.scales[i]).abs() > 0.002 {
+            let target = if over { profile.min(cap) } else { 1. };
+            if self.scales[i] == target && self.velocities[i] == 0. { continue; }
+            let rate = if target > self.scales[i] { RISE } else { RELEASE };
+            let (s,v) = crate::hover::spring_step(self.scales[i], self.velocities[i],target,rate,dt);
+            self.scales[i] = s.clamp(if in_place {1.} else {0.01},cap.max(1.));
+            self.velocities[i] = if self.scales[i] == s {v} else {0.};
+            if (target - self.scales[i]).abs() > 0.001 || self.velocities[i].abs() > 0.03 {
                 moving = true;
+            } else {
+                self.scales[i] = target;
+                self.velocities[i] = 0.;
             }
         }
         let (scales, shifts) = if in_place {
@@ -180,7 +185,7 @@ impl Magnifier {
 
     /// Immediately at rest (drag start, layout change mid-hover keeps the weight).
     pub fn reset(&mut self) {
-        self.weight = 0.0;
+        self.velocities.clear();
         self.scales.clear();
     }
 }
@@ -239,7 +244,7 @@ mod tests {
     fn icons_growing_in_place_never_slide_nor_shrink() {
         let slots = [(0.0, 42.0), (44.0, 42.0), (88.0, 42.0), (132.0, 42.0)];
         let mut m = Magnifier::default();
-        let k = 1.0 - (-SPRING / 60.0f32).exp();
+        let k = 1.0 / 60.;
         // The cursor sweeps the strip, then rests on the second icon.
         for i in 0..400 {
             let x = if i < 200 { i as f32 } else { 65.0 };
@@ -258,7 +263,7 @@ mod tests {
     fn the_magnifier_grows_then_settles_back() {
         let slots = [(0.0, 42.0), (44.0, 42.0), (88.0, 42.0)];
         let mut m = Magnifier::default();
-        let k = 1.0 - (-SPRING / 60.0f32).exp();
+        let k = 1.0 / 60.;
         let mut step = m.step(k, &slots, 65.0, true, MAG_PEAK, false);
         for _ in 0..120 {
             step = m.step(k, &slots, 65.0, true, MAG_PEAK, false);

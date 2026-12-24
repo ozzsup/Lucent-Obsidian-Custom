@@ -106,6 +106,8 @@ pub enum Act {
     /// Windows' battery saver on / off.
     BatterySaver(bool),
     Search(String),
+    QuickLight(bool),
+    QuickTimer(u32),
     /// Search answers: copy a value, change a dock setting, fetch the day's currency rates (answered as `rates`).
     CopyText(String),
     Tweak(super::answer::Tweak),
@@ -418,7 +420,7 @@ impl Runner {
             while let Ok(mut act) = rx.recv() {
                 // Latest intent wins: a drag queues many.
                 while let Ok(next) = rx.try_recv() {
-                    let same = matches!((&act, &next), (Act::Volume(_), Act::Volume(_)) | (Act::Seek(_), Act::Seek(_)))
+                    let same = matches!((&act, &next), (Act::Volume(_), Act::Volume(_)) | (Act::Seek(_), Act::Seek(_)) | (Act::Search(_), Act::Search(_)))
                         || matches!((&act, &next), (Act::Brightness(a, _), Act::Brightness(b, _)) if a == b)
                         || matches!((&act, &next), (Act::AppVolume(a, _), Act::AppVolume(b, _)) if a == b);
                     if !same {
@@ -711,11 +713,26 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 }
             });
         }
+        Act::QuickLight(night) => slow("nightshift", move || {
+            report("NightShift", lucent_core::win32::pc_lighting::set_night(night).map(|_| ()));
+        }),
+        Act::QuickTimer(_) => {} // UI thread owns timers for both monitors.
         Act::Search(q) => {
             let (hits, files) = if app_search::looks_like_path(&q) {
                 (value(&app_search::complete_path(&q)), Value::Array(Vec::new()))
             } else {
                 let mut hits = app_search::search(&q);
+                if let Some(other) = super::quick::alternate(&q) {
+                    let mut alt = app_search::search(&other);
+                    if alt.first().is_some_and(|h| h.name.to_lowercase().starts_with(&other))
+                        && !hits.first().is_some_and(|h| h.name.to_lowercase().starts_with(&q.to_lowercase())) {
+                        std::mem::swap(&mut hits, &mut alt);
+                    }
+                    let mut seen = std::collections::HashSet::new();
+                    hits.extend(alt);
+                    hits.retain(|h| seen.insert(h.path.clone()));
+                    hits.truncate(app_search::MAX_RESULTS);
+                }
                 let own = games_app(host);
                 if means_games(&q, &own.name) {
                     hits.insert(0, own);
@@ -732,7 +749,8 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 }
                 (value(&hits), value(&files))
             };
-            emit("search", serde_json::json!({ "query": q, "hits": hits, "files": files, "paths": app_search::looks_like_path(&q) }));
+            let indexing = lucent_core::win32::file_search::building();
+            emit("search", serde_json::json!({ "query": q, "hits": hits, "files": files, "paths": app_search::looks_like_path(&q), "indexing":indexing }));
         }
         Act::LoadTodos(list) => todos(host, &list, Ok(())),
         Act::TodoAdd(list, text) => {

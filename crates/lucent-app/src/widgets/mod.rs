@@ -11,6 +11,7 @@
 
 pub mod act;
 pub mod answer;
+pub(crate) mod quick;
 pub mod say;
 pub mod games;
 pub mod caret;
@@ -495,10 +496,13 @@ pub struct Widgets {
 
 /// The Start menu: the last instance of every dock, never on the strip; its anchor is the Start button.
 pub const MENU: &str = "system-menu";
+const QUICK: &str = "quick-launch";
 
 impl Widgets {
     pub fn new(items: Vec<Item>) -> Widgets {
         let (mut items, mut inst): (Vec<Item>, Vec<Box<dyn DockWidget>>) = items.into_iter().filter(|i| i.widget != "apps").filter_map(|i| make(&i.widget).map(|w| (i, w))).unzip();
+        items.push(Item { instance: QUICK.into(), widget: QUICK.into(), span: Span::Auto });
+        inst.push(search::quick());
         items.push(Item { instance: MENU.into(), widget: MENU.into(), span: Span::Auto });
         inst.push(start::make());
         Widgets { local_ink: Default::default(), tile_clip: None, widths: vec![0.0; items.len()], tiles: vec![[0.0; 4]; items.len()], items, inst, data: Data::default(), input: Input::default(), flyout: None, want_icons: Vec::new(), want_pictures: Vec::new(), side: false, glass: ui::CardGlass::default(), card: None, pending: Vec::new() }
@@ -507,8 +511,9 @@ impl Widgets {
     /// A new layout from the picker: instances that stay are kept (a running Pomodoro keeps running), the others
     /// are made or dropped; an open flyout closes.
     pub fn relayout(&mut self, items: Vec<Item>) {
-        let menu = self.inst.pop();
-        let menu_item = self.items.pop();
+        // The two virtual surfaces never occupy a tile or enter the saved layout.
+        let menu = self.inst.split_off(self.inst.len() - 2);
+        let menu_item = self.items.split_off(self.items.len() - 2);
         let mut old: std::collections::HashMap<String, Box<dyn DockWidget>> = self.items.drain(..).map(|i| i.instance).zip(self.inst.drain(..)).collect();
         let (mut items, mut inst): (Vec<Item>, Vec<Box<dyn DockWidget>>) = items.into_iter().filter(|i| i.widget != "apps").filter_map(|i| old.remove(&i.instance).or_else(|| make(&i.widget)).map(|w| (i, w))).unzip();
         items.extend(menu_item);
@@ -526,6 +531,30 @@ impl Widgets {
 
     pub fn menu_open(&self) -> bool {
         self.open_index() == Some(self.menu_index())
+    }
+
+    pub fn quick_open(&self) -> bool {
+        self.open_widget_id() == Some(QUICK)
+    }
+
+    pub fn toggle_quick(&mut self) {
+        let mut acts = Vec::new();
+        self.input.release = None;
+        self.input.keys.clear();
+        self.toggle(self.menu_index() - 1, true, &mut acts);
+        if let Some(f) = &mut self.flyout {
+            f.slide = None;
+        }
+        self.pending.extend(acts);
+    }
+
+    pub fn set_quick_anchor(&mut self, window: (f32, f32), height: f32, top: bool) {
+        let i = self.menu_index() - 1;
+        let h = height.min(8192.).max(1.);
+        // Keep the text baseline fixed as results arrive, including after a bottom
+        // dock grows its short overlay upwards. The window shrinks again on close.
+        let top_y = (h * 0.30).min((h - 560.).max(EDGE + 4.));
+        self.tiles[i] = [window.0 * 0.5, if top { top_y.max(90.) } else { window.1 - h + top_y }, 0., 0.];
     }
 
     /// The Start button moved (it glides with the layout): the menu opens over it.
@@ -614,7 +643,11 @@ impl Widgets {
         self.open_index().is_some_and(|i| self.inst[i].wants_focus())
     }
 
+    #[track_caller]
     pub fn close(&mut self) -> bool {
+        if self.quick_open() && lucent_core::perf::enabled() {
+            lucent_core::perf::log(&format!("quick close {}",std::panic::Location::caller()));
+        }
         match &mut self.flyout {
             Some(f) if !f.closing => {
                 f.closing = true;
@@ -796,6 +829,8 @@ impl Widgets {
             self.flyout = None;
             return;
         };
+        let quick = self.items[i].widget == QUICK && !cx.settings.side();
+        let w = if quick { w.min((window.0 - 2. * EDGE).max(1.)) } else { w };
         let anchor = self.tiles[i];
         // Laid out where it was last frame (input hits what the user sees), then moved to its new place.
         // A left bar is laid out as a top strip (ui/fold.rs): its flyouts open "below" it too.
@@ -809,7 +844,7 @@ impl Widgets {
         };
         let s = out.painter.s;
         let mut sub = crate::ui::paint::Painter::new(s, window);
-        let input_ok = !closing && alpha > 0.5;
+        let input_ok = !closing && (quick || alpha > 0.5);
         let used = {
             let mut sink = Vec::new();
             let acts = if input_ok { &mut out.acts } else { &mut sink };
@@ -838,7 +873,10 @@ impl Widgets {
             h
         };
         let h = (used + 2.0 * FLYOUT_PAD).min(FLYOUT_MAX_H);
-        let placed = place_flyout(anchor, w, h, window.0, below);
+        let mut placed = place_flyout(anchor, w, h, window.0, below);
+        if quick {
+            placed[1] = anchor[1];
+        }
         let rise = (1.0 - alpha) * if below { -6.0 } else { 6.0 };
         // The card: its own place, or on its way there from the neighbour's card (ease-out cubic, size morphs too).
         let card = match slide {
@@ -880,7 +918,11 @@ impl Widgets {
         }
         // The flyout is drawn over the tiles: it never overlaps them (it opens above the capsule), so the text-after-
         // quads order of the renderer cannot put a tile's label over it.
-        ui::flyout_card(out.painter, cx.theme, card, alpha, cx.theme.menu[3].max(0.94), self.glass);
+        let mut glass = self.glass;
+        if quick {
+            glass.smoke = glass.smoke.max(0.54);
+        }
+        ui::flyout_card(out.painter, cx.theme, card, alpha, cx.theme.menu[3].max(0.94), glass);
         self.card = Some((card, alpha));
         out.painter.quads.append(&mut sub.quads);
         out.painter.texts.append(&mut sub.texts);

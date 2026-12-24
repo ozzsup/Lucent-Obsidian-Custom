@@ -284,9 +284,13 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     uv = dropC + (uv - dropC) * (1.0 - 0.07 * dropW * h);
 
     // Liquid lens under the cursor: radial magnification toward the droplet centre.
-    let lensCenter = vec2f((u_hoverX() - cu.pad.x) / pill_size.x, 0.5);
+    // The lens follows the finger across the thickness of the glass, with
+    // slightly stronger curvature on its leading edge.
+    let flow = clamp(u_hoverVel() / 1550.0, -1.0, 1.0);
+    let lensCenter = vec2f((u_hoverX() - cu.pad.x + 0.16 * sigma() * flow) / pill_size.x,
+        0.5 + 0.13 * u_edgeDir() * u_hoverY());
     let toC = uv - lensCenter;
-    let lens = 0.12 * prox * (1.0 - 0.5 * clamp(length(toC * vec2f(pill_size.x / pill_size.y, 1.0)) * 0.5, 0.0, 1.0));
+    let lens = (0.155 + 0.025 * abs(flow)) * prox * (1.0 - 0.5 * clamp(length(toC * vec2f(pill_size.x / pill_size.y, 1.0)) * 0.5, 0.0, 1.0));
     uv = lensCenter + toC * (1.0 - lens);
 
     // Prism rim: R and B pulled apart along the normal, outermost 3px bevel only, none under the droplet.
@@ -349,6 +353,19 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     // normal, so the lit crest rolls with the pointer on either dock edge.
     let shoulder = prox * centreSide * rimF * (1.0 - band);
     col = mix(col, glintCol, min(1.0, u_rim() * (glint * (0.52 * centreSide + 0.10) + 0.28 * shoulder)));
+
+    // Thin secondary reflection below the bevel. It travels with the surface
+    // slope and splits off on a swipe. Reuse the frost pass, never re-sample
+    // the desktop or wash the text area with the highlight.
+    let angle = clamp(dxc / sigma(), -3.0, 3.0);
+    let thickness = 3.3 + 1.9 * prox + 0.95 * flow * angle;
+    let inner = 1.0 - smoothstep(0.2, 1.65, abs(-d / dpr - thickness));
+    let falloff = 1.0 - smoothstep(0.0, 1.8, abs(angle + 0.5 * flow));
+    let localRim = min(1.0, u_rim()) * (1.0 - dropW);
+    let reflection = (0.033 * keyLight + 0.21 * prox * falloff) * (0.48 + 0.52 * centreSide);
+    let cool = mix(vec3f(0.80, 0.90, 1.0), glintCol, 0.52);
+    col = mix(col, cool, localRim * inner * reflection * (1.0 - 0.58 * luma));
+    col *= 1.0 - 0.055 * localRim * shoulderF * (1.0 - inner) * smoothstep(0.5, 0.96, luma);
 
     // Music tint over the whole glass.
     col = mix(col, cu.amb2.rgb, ambLayer(puv, 0.92, 0.34) * u_ambientMix());
