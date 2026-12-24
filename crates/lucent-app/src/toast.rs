@@ -42,6 +42,8 @@ pub struct Toast {
     /// Only the local listener can create a native notification, never provider JSON.
     #[serde(skip)]
     pub notice: Option<lucent_core::win32::notifications::Note>,
+    #[serde(skip)]
+    pub inline_volume: Option<Instant>,
     pub id: String,
     pub title: String,
     pub subtitle: Option<String>,
@@ -222,6 +224,20 @@ impl Toasts {
     pub fn notice_id(&self) -> Option<u32> {
         self.live.iter().find(|l| !l.leaving)?.spec.notice.as_ref().map(|n|n.id)
     }
+
+    /// Keep a visible Windows notification and its action available while
+    /// giving immediate volume feedback in the header of that same island.
+    pub fn show_inline_volume(&mut self) {
+        let now=Instant::now();
+        let duration=Duration::from_millis(1550);
+        for l in self.live.iter_mut().filter(|l| !l.leaving && l.spec.notice.is_some()) {
+            l.spec.inline_volume=Some(now+duration);
+            if let Some(start)=l.since {
+                l.remaining=l.remaining.max(now.saturating_duration_since(start)+duration);
+            }
+            l.panel.redraw();
+        }
+    }
     pub fn icon(&mut self, key:&str, mips:&[Vec<u8>]) {
         for l in &mut self.live {
             if l.panel.icons.wants(key) {l.panel.set_icon(key,mips);l.panel.redraw();}
@@ -237,7 +253,9 @@ impl Toasts {
         if let Some(l) = self.live.iter_mut().find(|l| l.spec.id == spec.id && (!l.leaving || activity)) {
             l.leaving = false;
             l.panel.resize((w, spec.height()));
+            let level=l.spec.inline_volume;
             l.spec = spec;
+            if l.spec.notice.is_some() {l.spec.inline_volume=level;}
             (l.remaining, l.since) = (remaining, (!l.hovered()).then(Instant::now));
             l.panel.redraw();
             self.relayout();
@@ -317,6 +335,10 @@ impl Toasts {
     /// Expired timers start leaving, gone cards are destroyed. The next instant something is due.
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
         for l in &mut self.live {
+            if l.spec.inline_volume.is_some_and(|until|now>=until) {
+                l.spec.inline_volume=None;
+                l.panel.redraw();
+            }
             if l.since.is_some_and(|t| now >= t + l.remaining) {
                 l.dismiss();
             }
@@ -326,7 +348,7 @@ impl Toasts {
         if self.live.len() != before {
             self.relayout();
         }
-        self.live.iter().filter_map(|l| l.since.map(|t| t + l.remaining)).min()
+        self.live.iter().flat_map(|l| [l.since.map(|t| t+l.remaining),l.spec.inline_volume]).flatten().min()
     }
 
     /// Draw the toast whose window asked for it.

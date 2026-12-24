@@ -34,6 +34,7 @@ use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInst
 use windows::core::{GUID, Interface, PCWSTR, PWSTR, implement};
 
 use super::apps_enum;
+use super::volume_keys::Key;
 
 /// PKEY_Device_FriendlyName ("Speakers (Realtek(R) Audio)").
 const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY =
@@ -165,6 +166,8 @@ pub fn stepped(current: u32, delta: i32) -> u32 {
 
 #[derive(Debug)]
 enum Command {
+    Key(Key, std::time::Instant),
+    KeyLease(std::time::Instant),
     SetVolume(u32),
     Step(i32),
     /// `None` toggles.
@@ -213,6 +216,16 @@ fn notify(command: Command) {
     if let Some(tx) = TX.get() {
         let _ = tx.lock().send((command, None));
     }
+}
+
+/// The UI's activity pulse never waits for COM on the sentinel thread.
+pub fn island_volume_keys(ready:bool) {
+    if ready {notify(Command::KeyLease(std::time::Instant::now()));}
+    else {super::sentinel::volume_keys_ready(false);}
+}
+
+pub(super) fn enqueue_key(key:Key)->bool {
+    TX.get().is_some_and(|tx|tx.lock().send((Command::Key(key,std::time::Instant::now()),None)).is_ok())
 }
 
 pub fn set_volume(volume: u32) -> Result<AudioState, String> {
@@ -412,6 +425,19 @@ fn bind_default(enumerator: &IMMDeviceEnumerator) -> Option<Bound> {
     }
 }
 
+/// Verify actual control capability once at bind time. A valid device name or
+/// cached UI state alone does not mean that endpoint volume calls work.
+fn supports_keys(bound: Option<&Bound>) -> bool {
+    let Some(b) = bound else { return false };
+    let (mut current, mut steps) = (0, 0);
+    unsafe {
+        b.endpoint.GetVolumeStepInfo(&mut current, &mut steps).is_ok()
+            && current < steps && steps > 1
+            && b.endpoint.GetMasterVolumeLevelScalar().is_ok()
+            && b.endpoint.GetMute().is_ok()
+    }
+}
+
 fn read_state(enumerator: &IMMDeviceEnumerator, bound: Option<&Bound>) -> AudioState {
     let Some(b) = bound else { return AudioState::unavailable() };
     unsafe {
@@ -515,6 +541,22 @@ fn apply(enumerator: &IMMDeviceEnumerator, bound: &mut Option<Bound>, command: C
     let b = bound.as_ref().ok_or("no audio output device")?;
     unsafe {
         match command {
+            Command::Key(key,_) => {
+                match key {
+                    Key::Up => {
+                        b.endpoint.VolumeStepUp(&LUCENT_CONTEXT).map_err(|e|e.to_string())?;
+                        if b.endpoint.GetMute().map_err(|e| e.to_string())?.as_bool(){
+                            b.endpoint.SetMute(false,&LUCENT_CONTEXT).map_err(|e|e.to_string())?;
+                        }
+                    }
+                    Key::Down => b.endpoint.VolumeStepDown(&LUCENT_CONTEXT).map_err(|e|e.to_string())?,
+                    Key::Mute => {
+                        let muted=b.endpoint.GetMute().map_err(|e|e.to_string())?.as_bool();
+                        b.endpoint.SetMute(!muted,&LUCENT_CONTEXT).map_err(|e|e.to_string())?;
+                    }
+                }
+            }
+            Command::KeyLease(_) => {}
             Command::SetVolume(v) => {
                 b.endpoint.SetMasterVolumeLevelScalar(v as f32 / 100.0, &LUCENT_CONTEXT).map_err(|e| e.to_string())?;
                 // Dragging the slider up from mute un-mutes, like the Windows flyout: the slider showed 0 while
@@ -567,18 +609,51 @@ fn run(rx: Receiver<(Command, Option<Reply>)>) {
         let _ = enumerator.RegisterEndpointNotificationCallback(&device_callback);
     }
     let mut bound = bind_default(&enumerator);
+    let mut keys_ready = supports_keys(bound.as_ref());
     publish(read_state(&enumerator, bound.as_ref()));
     // Core Audio DLLs and per-device property stores are loaded once at startup; return the pages.
     super::request_trim(Duration::from_secs(2));
 
     for (command, reply) in rx {
+        if let Command::KeyLease(at)=command {
+            // A heartbeat does not enumerate devices or change the current volume.
+            if at.elapsed()<Duration::from_secs(2) {
+                super::sentinel::volume_keys_ready(keys_ready && bound.is_some() && LATEST.lock().available);
+            }
+            continue;
+        }
+        let before=if let Command::Key(_,at)=command {
+            if !keys_ready || at.elapsed()>Duration::from_secs(1){
+                keys_ready=false;
+                super::sentinel::volume_keys_ready(false);
+                continue;
+            }
+            let current=LATEST.lock();
+            Some((current.volume,current.muted))
+        }else{None};
         if matches!(command, Command::Sessions(_) | Command::SetAppVolume(..) | Command::SetAppMute(..)) {
             apply_session_command(bound.as_ref(), command);
             continue;
         }
+        let rebind=matches!(command,Command::Rebind|Command::SetDefault(_));
         let result = apply(&enumerator, &mut bound, command);
+        if rebind {
+            keys_ready=result.is_ok() && supports_keys(bound.as_ref());
+            if !keys_ready {super::sentinel::volume_keys_ready(false);}
+        }
         let state = read_state(&enumerator, bound.as_ref());
         publish(state.clone());
+        if let Some(old)=before {
+            if result.is_err() || !state.available {
+                // A failed endpoint must not take the keys again on every heartbeat.
+                // Leave them with Windows until a successful device rebind.
+                keys_ready=false;
+                super::sentinel::volume_keys_ready(false);
+            } else if old==(state.volume,state.muted) {
+                // Pressing a key at a limit produces no endpoint callback.
+                if let Some(sink)=APP.get(){sink.emit("audio:limit",serde_json::to_value(&state).unwrap_or_default());}
+            }
+        }
         if let Some(reply) = reply {
             let _ = reply.send(result.map(|_| state));
         }

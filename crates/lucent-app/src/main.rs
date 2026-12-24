@@ -4356,6 +4356,10 @@ impl App {
         let exclude = self.panels_excluded();
         let windows = spec.notice.is_some();
         if !windows && self.activity.notice_id().is_some() {
+            if spec.kind.as_deref()==Some("level") {
+                self.activity.show_inline_volume();
+                return;
+            }
             self.deferred_activity=Some((Instant::now(),spec));
             return;
         }
@@ -4598,7 +4602,9 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::NoticePulse => {
-                notice::pulse(self.taskbar.as_ref().is_some_and(|t|t.applied()) && self.activity_anchor().is_some());
+                let ready=self.taskbar.as_ref().is_some_and(|t|t.applied()) && self.activity_anchor().is_some();
+                notice::pulse(ready);
+                audio::island_volume_keys(ready);
             }
             UserEvent::Notices(epoch, delta) => {
                 if !notice::current(epoch) || self.activity_anchor().is_none() {return;}
@@ -5010,7 +5016,7 @@ impl ApplicationHandler<UserEvent> for App {
                         self.toast(event_loop,item);
                     }
                 }
-                if matches!(topic.as_str(),"lighting:confirmed"|"download:finished") { return; }
+                if matches!(topic.as_str(),"lighting:confirmed"|"download:finished"|"audio:limit") { return; }
                 if topic == "lyrics" {
                     if let Some(is) = &mut self.island {
                         is.apply(&topic, v.clone());

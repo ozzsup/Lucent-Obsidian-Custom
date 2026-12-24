@@ -33,7 +33,7 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification};
 use windows::Win32::System::Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification, UnregisterPowerSettingNotification};
 
-use super::brightness;
+use super::{brightness,volume_keys};
 
 /// `dbt.h`: a device (here a volume, broadcast to every top-level window) arrived / was removed.
 const DBT_DEVICEARRIVAL: u32 = 0x8000;
@@ -49,6 +49,14 @@ pub const HOTKEY_REPORT_ID: i32 = 0x4C52; // "LR"
 const WM_APP_APPBARS: u32 = WM_APP + 0x30;
 /// Register (wParam 1) or release (0) Alt+Space on this thread: a hotkey belongs to the thread of its window.
 const WM_APP_SEARCH_HOTKEY: u32 = WM_APP + 0x32;
+const WM_APP_VOLUME_KEYS: u32 = WM_APP + 0x33;
+
+pub(super) fn volume_keys_ready(available:bool) {
+    let hwnd=HWND_SENTINEL.load(Ordering::SeqCst);
+    if hwnd!=0 {
+        unsafe {let _=PostMessageW(Some(HWND(hwnd as *mut _)),WM_APP_VOLUME_KEYS,WPARAM(available as usize),LPARAM(0));}
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub enum SentinelEvent {
@@ -154,6 +162,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_HOTKEY if wparam.0 as i32 == HOTKEY_SEARCH_ID => {
             dispatch(SentinelEvent::SearchHotkey);
+            LRESULT(0)
+        }
+        WM_HOTKEY if volume_keys::handle(hwnd,wparam.0 as i32,lparam) => LRESULT(0),
+        WM_APP_VOLUME_KEYS => {
+            volume_keys::renew(hwnd, wparam.0!=0);
+            LRESULT(0)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_TIMER if wparam.0==volume_keys::TIMER => {
+            volume_keys::renew(hwnd,false);
             LRESULT(0)
         }
         WM_APP_APPBARS => {
@@ -398,6 +415,7 @@ pub fn start(callback: Callback) {
                 }
             }
             HWND_SENTINEL.store(0, Ordering::SeqCst);
+            volume_keys::renew(hwnd,false);
             let _ = WTSUnRegisterSessionNotification(hwnd);
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_RESTORE_ID);
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_SEARCH_ID);

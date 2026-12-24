@@ -36,7 +36,7 @@ impl Events {
             Toast::new(ID, kind, title, sub).lasting(ms)
         };
         match topic {
-            "audio:state" if flag(v, "available") => {
+            "audio:state" | "audio:limit" if flag(v, "available") => {
                 let name = text(v, "deviceName");
                 let new = (
                     text(v, "deviceId").to_string(),
@@ -52,7 +52,7 @@ impl Events {
                         2900,
                     ));
                 }
-                (prev != new).then(|| {
+                (prev != new || topic == "audio:limit").then(|| {
                     item(
                         "level",
                         if new.2 {
@@ -153,7 +153,18 @@ pub fn paint(ui: &mut Ui, r: [f32; 4], spec: &Toast) -> bool {
         let width = w - 111.;
         let app = if note.app.is_empty() { "Windows" } else { &note.app };
         let shift = if sub.is_empty() { 9. } else { 0. };
-        ui.label(app, 11., 550, x1, width, cy - 19. + shift, Align::Start, t.muted);
+        let head=cy - 19. + shift;
+        let level=spec.inline_volume.is_some();
+        ui.label(app, 11., 550, x1, if level {width-128.} else {width}, head, Align::Start, t.muted);
+        if level {
+            let device=ui.cx.data.get("audio:state");
+            let percent=num(device,"volume").unwrap_or(0.).clamp(0.,100.);
+            let muted=flag(device,"muted");
+            let end=x1+width;
+            ui.glyph(crate::widgets::audio::speaker(percent,muted),13.,end-110.,head,t.text);
+            ui.progress_ltr([end-96.,head-1.5,52.,3.],if muted {0.} else {percent as f32/100.},t.text);
+            ui.label_ltr(&format!("{percent:.0}%"),11.,600,end-42.,42.,head,Align::End,t.text);
+        }
         ui.label(&spec.title, 14., 650, x1, width, cy + shift, Align::Start, t.text);
         if !sub.is_empty() {
             ui.label(sub, 12.5, 450, x1, width, cy + 19., Align::Start, t.text);
@@ -434,6 +445,16 @@ mod tests {
         ] {
             assert!(events.update(topic, &v, Lang::Ru).is_none());
         }
+    }
+    #[test]
+    fn a_key_at_the_volume_limit_still_gets_one_island() {
+        let mut events=Events::default();
+        let v=json!({"available":true,"volume":100,"muted":false});
+        assert!(events.update("audio:state",&v,Lang::Ru).is_none());
+        let card=events.update("audio:limit",&v,Lang::Ru).unwrap();
+        assert_eq!(card.id,ID);
+        assert_eq!(card.subtitle.as_deref(),Some("100%"));
+        assert!(events.update("audio:state",&v,Lang::Ru).is_none());
     }
     #[test]
     fn changes_only() {

@@ -33,6 +33,7 @@ pub mod power;
 pub mod recent;
 pub mod screen_time;
 pub mod sentinel;
+mod volume_keys;
 pub mod taskbar;
 pub mod telemetry;
 pub mod tray_icons;
